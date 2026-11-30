@@ -241,6 +241,14 @@ public fn mock(m: MockTransport) -> PlainStream
 
 A scripted transport, for tests.
 
+### PlainStream.intoTcp
+
+```ceesafe
+public fn intoTcp(this) -> TcpTransport?
+```
+
+The TCP connection it is, to be used in two directions at once (Web ADR 0023); null for a mock.
+
 ### PlainStream.closer
 
 ```ceesafe
@@ -638,6 +646,15 @@ public fn abort(this)
 
 Closes abortively: the peer gets a reset (RST) instead of the end of the stream, and unsent bytes are
 discarded (SO_LINGER 0). For a connection that broke the protocol, and for tests of a peer's reset.
+
+### TcpTransport.intoStream
+
+```ceesafe
+public fn intoStream(this) -> AsyncTcpStream?
+```
+
+The socket, whose reads and writes may run at once from two tasks (lib/std's AsyncTcpStream takes them through
+shared borrows; Web ADR 0023); null once a write poisoned it or its writing was shut.
 
 ### TcpTransport.isPoisoned
 
