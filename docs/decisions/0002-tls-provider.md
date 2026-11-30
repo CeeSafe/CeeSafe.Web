@@ -144,7 +144,7 @@ Exceeding any limit closes the connection with an alert where possible.
    | `wt_cfg_use_pem(ctx, chain, len, key, len) -> i32` | the leaf first, then the chain; checks the key matches. 1 on success |
    | `wt_cfg_trust_pem(ctx, pem, len) -> i32` | adds each certificate as a root; the number added |
    | `wt_cfg_trust_default(ctx) -> i32` | OpenSSL's default CA locations |
-   | `wt_cfg_set_alpn(ctx, wire, len) -> i32` | the protocols in preference order (wire form, at most 64 bytes): offered by a client; a server picks its own first that the client offers, and with none in common goes on without ALPN (`SSL_TLSEXT_ERR_NOACK`), so a client without `h2` still gets HTTP/1.1 |
+   | `wt_cfg_set_alpn(ctx, wire, len) -> i32` | the protocols in preference order (wire form, at most 255 bytes; 64 before 2026-11-30, too few for three versioned names): offered by a client; a server picks its own first that the client offers, and with none in common goes on without ALPN (`SSL_TLSEXT_ERR_NOACK`), so a client without `h2` still gets HTTP/1.1 |
 
 2. **Connection functions added:** `wt_ctx_new(cfg, server, host, len)` (a client's `host` is copied and verified
    against the SAN, as an IP address when it parses as one; SNI is sent for names only); `wt_pending(ctx)`;
