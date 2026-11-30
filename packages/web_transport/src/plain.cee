@@ -19,6 +19,12 @@ public struct PlainStream {
     /// A scripted transport, for tests.
     public fn mock(m: MockTransport) -> PlainStream => PlainStream { plain: Plain.Mock(m) };
 
+    /// The TCP connection it is, to be used in two directions at once (Web ADR 0023); null for a mock.
+    public fn intoTcp(this) -> TcpTransport? => match (this.plain) {
+        Plain.Tcp(t) => Some(t),
+        Plain.Mock(_) => null,
+    };
+
     /// `TcpTransport.closer()` for TCP; null for a mock.
     public fn closer(borrow this) -> StreamCloser? => match (borrow this.plain) {
         Plain.Tcp(t) => t.closer(),

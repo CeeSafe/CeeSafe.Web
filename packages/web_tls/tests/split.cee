@@ -1,0 +1,76 @@
+// TlsSplit (Web ADR 0023): a connection read and written at once.
+import web_core;
+import web_transport;
+
+/// The byte at `p` of a side's stream: each side its own pattern, so a byte crossing over is caught.
+fn patternByte(side: u8, p: usize) -> u8 => truncate<u8>((p * 31 + p / 4093) % 251) ^ side;
+
+/// Writes `total` bytes of `side`'s pattern, 64 KiB at a time.
+async fn sendPattern(t: borrow TlsSplit, side: u8, total: usize) -> Result<void, NetError> {
+    var buf = Vector<u8>.create();
+    match (buf.resize(65536, 0)) { Ok() => {} Err(_) => { return Err(NetError.OutOfMemory); } }
+    var at: usize = 0;
+    while (at < total) {
+        let n = (total - at).min(buf.length);
+        for (i in 0..n) { buf[i] = patternByte(side, at + i); }
+        await t.write(buf.view()[..n])?;
+        at += n;
+    }
+    return Ok();
+}
+
+/// Reads `total` bytes of `side`'s pattern; Reset at the first wrong byte.
+async fn expectPattern(t: borrow TlsSplit, side: u8, total: usize) -> Result<void, NetError> {
+    var buf = [0u8; 16384];
+    var at: usize = 0;
+    while (at < total) {
+        let n = await t.read(mut buf[..])?;
+        if (n == 0) { return Err(NetError.Closed); }
+        for (i in 0..n) {
+            if (buf[i] != patternByte(side, at + i)) { return Err(NetError.Reset); }
+        }
+        at += n;
+    }
+    return Ok();
+}
+
+/// One end: it writes its pattern while it reads the other's, at once.
+async fn bothWays(t: borrow TlsSplit, mine: u8, theirs: u8, total: usize) -> Result<void, NetError> =>
+    await Async.scope(NetError.OutOfMemory, (sc) => {
+        sc.spawn(async () => await sendPattern(t, mine, total));
+        sc.spawn(async () => await expectPattern(t, theirs, total));
+    });
+
+async fn splitServer(listener: borrow Listener, config: borrow TlsConfig, total: usize) -> Result<void, NetError> {
+    let stream = await listener.accept()?;
+    let t = (await TlsTransport.accept(stream, config, Deadline.after(5000))?).split()?;
+    return await bothWays(t, 0x5a, 0xa5, total);
+}
+
+async fn splitClient(port: u16, config: borrow TlsConfig, total: usize) -> Result<void, NetError> {
+    let tcp = PlainStream.tcp(await TcpTransport.connect("127.0.0.1", port)?);
+    let t = (await TlsTransport.connect(tcp, config, "localhost", Deadline.after(5000))?).split()?;
+    return await bothWays(t, 0xa5, 0x5a, total);
+}
+
+/// Each end writes 8 MiB while it reads the other's 8 MiB. One task per end, each writing before it reads, would stop
+/// for good: both sockets' buffers fill and neither end reads. Split, each end reads while it writes.
+@test
+async fn both_ways_at_once() -> Result<void, TestFailure> {
+    let s = setup();
+    let serverConfig = setupOk(TlsConfig.server(chainOf(s.cert).bytes(), keyOf(s.cert).bytes()))?;
+    var clientConfig = setupOk(TlsConfig.client())?;
+    setupDone(clientConfig.trustPem(trustOf(s.trust).bytes()))?;
+    let listener = net(Listener.bind("127.0.0.1", 0))?;
+    let port = net(listener.port())?;
+    let total: usize = 8 * 1048576;
+    let r: Result<void, NetError> = await Async.deadline(Deadline.after(60000).instant(), NetError.TimedOut, async () =>
+        await Async.scope(NetError.OutOfMemory, (sc) => {
+            sc.spawn(async () => await splitServer(listener, serverConfig, total));
+            sc.spawn(async () => await splitClient(port, clientConfig, total));
+        }));
+    match (r) {
+        Ok() => { return Ok(); }
+        Err(e) => { return Err(TestFailure.create(NetErrors.describe(e))); }
+    }
+}

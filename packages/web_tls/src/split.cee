@@ -1,0 +1,205 @@
+// TlsSplit (Web ADR 0023): a TLS connection read and written at once by two tasks of one thread. A TlsTransport takes
+// `borrow mut` for every read and write, so one task cannot wait to write one connection while it reads another: a
+// relay that forwards both ways in one task stalls one way while the other waits. Split, the reader and the writer
+// share the shim's context in a RefCell, borrowed only between awaits, never across one; the socket is lib/std's
+// AsyncTcpStream, whose reads and writes take shared borrows; and the writes, the writer's and a reply the reader
+// owes, take turns through an AsyncMutex, so records are never interleaved.
+import web_core;
+
+/// What the two halves share: the shim's context, ciphertext read and not yet fed, and whether a write failed or was
+/// cut off.
+@noncopy
+struct SplitEngine {
+    conn: WtConn;
+    incoming: OwnedBuffer;
+    poisoned: bool;
+    /// A write was under way: if it is still set when the next starts, the earlier one was cancelled partway.
+    writing: bool;
+    /// A flush holds the turn: it takes everything the shim has, a reply the reader owes with it, so the reader does
+    /// not wait for the turn (it would wait behind a writer the peer is not reading, while the peer's reader waits
+    /// behind its own writer: both stop).
+    flushing: bool;
+}
+
+/// A TLS connection split for reading and writing at once (`TlsTransport.split`). `read` and `write` take shared
+/// borrows: one task reads while another writes. Two tasks reading at once, or two writing, take turns as they reach
+/// the engine; their bytes do not interleave within one call's record, but which goes first is theirs to arrange.
+/// Not thread-safe: both tasks run on one thread (`Async.scope`'s `spawn`).
+@noncopy
+public struct TlsSplit {
+    private stream: AsyncTcpStream;
+    private engine: RefCell<SplitEngine>;
+    private turn: AsyncMutex<bool>;
+    private negotiated: Alpn;
+
+    fn over(
+        stream: AsyncTcpStream,
+        conn: WtConn,
+        incoming: OwnedBuffer,
+        negotiated: Alpn,
+    ) -> Result<TlsSplit, NetError> {
+        let turn = match (AsyncMutex<bool>.create(false)) {
+            Ok(m) => m,
+            Err(_) => { return Err(NetError.OutOfMemory); }
+        };
+        let engine = SplitEngine { conn: conn, incoming: incoming, poisoned: false, writing: false, flushing: false };
+        return Ok(
+            TlsSplit {
+                stream: stream,
+                engine: RefCell<SplitEngine>.create(engine),
+                turn: turn,
+                negotiated: negotiated,
+            },
+        );
+    }
+
+    /// The application protocol the handshake agreed.
+    public fn alpn(borrow this) -> Alpn => this.negotiated;
+
+    /// Decrypted bytes: at least one, or 0 at the end (the peer's close_notify, or the stream ending without one).
+    /// Cancelling it loses nothing: ciphertext read and not yet fed stays for the next read.
+    /// Safety: wt_read writes at most `buffer.length` bytes; wt_feed reads at most the readable bytes and keeps no
+    /// pointer; the engine is borrowed only between awaits.
+    public async fn read(borrow this, buffer: SliceMut<u8>) -> Result<usize, NetError> {
+        if (buffer.length == 0) {
+            return Err(NetError.LimitExceeded);
+        }
+        var chunk = [0u8; 17413]; // one record's ciphertext at most
+        loop {
+            var owed = false;
+            var fed = false;
+            {
+                var guard = this.engine.write();
+                let e = guard.data();
+                let n = unsafe { wt_read(e.conn.raw, buffer.ptr, buffer.length) };
+                if (n > 0) {
+                    return Ok(truncate<usize>(n));
+                }
+                if (n == Wt.closed()) {
+                    return Ok(0);
+                }
+                if (n != Wt.wantRead() && n != Wt.wantWrite()) {
+                    return Err(NetError.Tls(reasonOf(unsafe { wt_reason(e.conn.raw) })));
+                }
+                // A reply the protocol owes (a key update), unless a flush under way takes it.
+                owed = !e.flushing && unsafe { wt_pending(e.conn.raw) } > 0;
+                if (!e.incoming.isEmpty()) {
+                    let ready = e.incoming.readable();
+                    let taken = unsafe { wt_feed(e.conn.raw, ready.ptr, ready.length) };
+                    if (taken == Wt.full()) {
+                        return Err(NetError.Tls(TlsReason.Protocol));
+                    }
+                    if (taken < 0) {
+                        return Err(NetError.Tls(reasonOf(unsafe { wt_reason(e.conn.raw) })));
+                    }
+                    e.incoming.consume(truncate<usize>(taken))?;
+                    fed = taken > 0;
+                }
+            }
+            if (owed) {
+                await this.flush()?;
+            }
+            if (fed) {
+                continue;
+            }
+            let n = match (await this.stream.read(mut chunk[..])) {
+                Ok(n) => n,
+                Err(e) => { return Err(NetErrors.fromAsync(e)); }
+            };
+            if (n == 0) {
+                return Ok(0);
+            }
+            var guard = this.engine.write();
+            let e = guard.data();
+            e.incoming.compact();
+            if (e.incoming.spareLength() < n) {
+                let wanted = e.incoming.length() + n;
+                if (e.incoming.reserve(wanted).isErr()) {
+                    return Err(NetError.OutOfMemory);
+                }
+            }
+            e.incoming.append(chunk[..n])?;
+        }
+    }
+
+    /// Encrypts all of `bytes` and writes the records. A failed write poisons the connection, and so does one
+    /// cancelled partway (found by the next): its records may have gone in part.
+    /// Safety: wt_write reads at most each chunk's length and keeps no pointer.
+    public async fn write(borrow this, bytes: Slice<u8>) -> Result<void, NetError> {
+        {
+            var guard = this.engine.write();
+            let e = guard.data();
+            if (e.poisoned) {
+                return Err(NetError.Closed);
+            }
+            var at: usize = 0;
+            while (at < bytes.length) {
+                let end = (at + 16384).min(bytes.length);
+                let piece = bytes[at..end];
+                if (unsafe { wt_write(e.conn.raw, piece.ptr, piece.length) } < 0) {
+                    e.poisoned = true;
+                    return Err(NetError.Tls(reasonOf(unsafe { wt_reason(e.conn.raw) })));
+                }
+                at = end;
+            }
+        }
+        return await this.flush();
+    }
+
+    /// Writes all the ciphertext the shim has, the writer's and the reader's alike, in its order: one task at a time.
+    /// Safety: wt_take writes at most the local array's length.
+    async fn flush(borrow this) -> Result<void, NetError> {
+        let held = match (await this.turn.lock()) {
+            Ok(g) => g,
+            Err(e) => { return Err(NetErrors.fromAsync(e)); }
+        };
+        {
+            var guard = this.engine.write();
+            let e = guard.data();
+            e.flushing = true;
+        }
+        let result = await this.flushHeld();
+        var guard = this.engine.write();
+        let e = guard.data();
+        e.flushing = false;
+        return result;
+    }
+
+    /// `flush`'s writes, the turn held.
+    /// Safety: wt_take writes at most the local array's length.
+    async fn flushHeld(borrow this) -> Result<void, NetError> {
+        var out = [0u8; 16384];
+        loop {
+            var n: i64 = 0;
+            {
+                var guard = this.engine.write();
+                let e = guard.data();
+                if (e.writing) {
+                    e.poisoned = true; // an earlier write was cancelled partway
+                }
+                if (e.poisoned) {
+                    return Err(NetError.Closed);
+                }
+                n = unsafe { wt_take(e.conn.raw, borrow mut out[0] as *mut u8, out.length) };
+                if (n > 0) {
+                    e.writing = true;
+                }
+            }
+            if (n <= 0) {
+                return Ok();
+            }
+            match (await this.stream.write(out[..truncate<usize>(n)])) {
+                Ok() => {}
+                Err(err) => {
+                    var guard = this.engine.write();
+                    let e = guard.data();
+                    e.poisoned = true;
+                    return Err(NetErrors.fromAsync(err));
+                }
+            }
+            var guard = this.engine.write();
+            let e = guard.data();
+            e.writing = false;
+        }
+    }
+}

@@ -65,6 +65,10 @@ public struct TcpTransport {
         }
     }
 
+    /// The socket, whose reads and writes may run at once from two tasks (lib/std's AsyncTcpStream takes them through
+    /// shared borrows; Web ADR 0023); null once a write poisoned it or its writing was shut.
+    public fn intoStream(this) -> AsyncTcpStream? => if (this.poisoned || this.shut) null else Some(this.stream);
+
     /// Whether a failed or cancelled write poisoned it (Web ADR 0001 §3.4).
     public fn isPoisoned(borrow this) -> bool => this.poisoned;
 

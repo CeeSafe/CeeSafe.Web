@@ -3,6 +3,7 @@
 - [enum TlsSetupError](#enum-tlssetuperror)
 - [struct TlsConfig](#struct-tlsconfig)
 - [fn opensslVersion](#fn-opensslversion)
+- [struct TlsSplit](#struct-tlssplit)
 - [struct TlsTransport](#struct-tlstransport)
 - [struct TlsAcceptor](#struct-tlsacceptor)
 - [struct TlsConnector](#struct-tlsconnector)
@@ -212,14 +213,53 @@ public fn opensslVersion(out: SliceMut<u8>) -> usize
 The OpenSSL in use, as its version text ("OpenSSL 3.6.4 25 Aug 2026"), written into `out`; its length.
 Safety: the shim copies at most `out.length` bytes into `out`.
 
+## struct TlsSplit
+
+```ceesafe
+@noncopy
+public struct TlsSplit
+```
+
+A TLS connection split for reading and writing at once (`TlsTransport.split`). `read` and `write` take shared
+borrows: one task reads while another writes. Two tasks reading at once, or two writing, take turns as they reach
+the engine; their bytes do not interleave within one call's record, but which goes first is theirs to arrange.
+Not thread-safe: both tasks run on one thread (`Async.scope`'s `spawn`).
+
+### TlsSplit.alpn
+
+```ceesafe
+public fn alpn(borrow this) -> Alpn
+```
+
+The application protocol the handshake agreed.
+
+### TlsSplit.read
+
+```ceesafe
+public async fn read(borrow this, buffer: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+Decrypted bytes: at least one, or 0 at the end (the peer's close_notify, or the stream ending without one).
+Cancelling it loses nothing: ciphertext read and not yet fed stays for the next read.
+Safety: wt_read writes at most `buffer.length` bytes; wt_feed reads at most the readable bytes and keeps no
+pointer; the engine is borrowed only between awaits.
+
+### TlsSplit.write
+
+```ceesafe
+public async fn write(borrow this, bytes: Slice<u8>) -> Result<void, NetError>
+```
+
+Encrypts all of `bytes` and writes the records. A failed write poisons the connection, and so does one
+cancelled partway (found by the next): its records may have gone in part.
+Safety: wt_write reads at most each chunk's length and keeps no pointer.
+
 ## struct TlsTransport
 
 ```ceesafe
 @threadSafe
 @noncopy
-public struct TlsTransport {
-    drop { … }
-}
+public struct TlsTransport
 ```
 
 A TLS connection over a plain stream. Thread-safe by this package's claim (Web ADR 0009 §1): its SSL is used by one
@@ -303,6 +343,16 @@ public fn failure(borrow this, out: SliceMut<u8>) -> usize
 
 The text of the last TLS failure (OpenSSL's, or the certificate check's) in `out`; its length.
 Safety: the shim copies at most `out.length` bytes into `out` and writes the length into a local.
+
+### TlsTransport.split
+
+```ceesafe
+public fn split(this) -> Result<TlsSplit, NetError>
+```
+
+This connection as a reader and a writer that may run at once, in two tasks of one thread (Web ADR 0023): a
+relay's two directions, or a session that reads while it writes. TCP only; a mock, a poisoned transport, or a
+stream whose writing was shut is `Err(NetError.Closed)`.
 
 Implements `Transport`.
 
