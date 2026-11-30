@@ -53,8 +53,9 @@ enum {
 
 /* The most ciphertext waiting in the read BIO: two full records (Web ADR 0002 §3.4). */
 #define WT_READ_BIO_LIMIT (2 * (16384 + 2048 + 5))
-/* The longest ALPN list a configuration holds, in wire form. */
-#define WT_ALPN_MAX 64
+/* The longest ALPN list a configuration holds, in wire form: 255 bytes, room for several protocols of a
+   versioned application protocol (Cee Support offers three names of up to 30 bytes, 86 in all). */
+#define WT_ALPN_MAX 255
 /* The longest certificate list a peer may send (SSL_CTX_set_max_cert_list). */
 #define WT_MAX_CERT_LIST (64 * 1024)
 /* The most names a server's SNI table holds: a proxy's certificate store, every SAN of every certificate. The table
