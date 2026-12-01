@@ -1221,6 +1221,10 @@ public struct ClientResponse {
     /// Whether the response came over HTTP/2.
     public fn isHttp2(borrow this) -> bool => this.stream.length > 0;
 
+    /// Whether the body's end has been read, so `read` gives 0. Known as soon as the last byte of a declared length is
+    /// read; for a chunked body or an HTTP/2 stream, perhaps only once `read` has returned 0.
+    public fn ended(borrow this) -> bool => this.done;
+
     /// The `location` resolved against `base`, for a redirect.
     fn location(borrow this, base: borrow Url) -> Url? {
         let value = match (this.header("location")) {

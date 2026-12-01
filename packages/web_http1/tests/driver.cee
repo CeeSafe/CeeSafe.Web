@@ -306,6 +306,75 @@ async fn large_writes_go_out_directly() -> Result<void, TestFailure> {
     return Ok();
 }
 
+/// The body of `/gathered`: `pieces` pieces of 16 KiB whose byte i is 'a' + i % 26.
+fn gatheredBody(pieces: usize) -> Result<Vector<u8>, TestFailure> {
+    var v = Vector<u8>.create();
+    for (k in 0..pieces) {
+        for (i in 0..16384) {
+            match (v.push(truncate<u8>(97 + i % 26))) {
+                Ok() => {}
+                Err(_) => { return Err(TestFailure.create("memory")); }
+            }
+        }
+    }
+    return Ok(v);
+}
+
+/// Web ADR 0026: a streamed body's large writes are gathered up to `gatherBytes` (256 KiB) and sent together. 64
+/// writes of 16 KiB go out as four chunks of 256 KiB (0x40000) in four sends, the last chunk after them, where they
+/// were 64 sends; with a declared length, four sends and nothing after. With `gatherBytes` 0, each write is sent at
+/// once, as before.
+@test
+async fn streamed_writes_are_gathered() -> Result<void, TestFailure> {
+    let body = gatheredBody(64)?;
+    let all = body.view();
+    var chunked = Vector<u8>.create();
+    Check.isTrue(pushText(mut chunked, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ntransfer-encoding: chunked\r\n\r\n"), "e")?;
+    for (k in 0..4) {
+        Check.isTrue(pushText(mut chunked, "40000\r\n") && pushBytes(mut chunked, all[k * 262144..(k + 1) * 262144]) &&
+            pushText(mut chunked, "\r\n"), "e")?;
+    }
+    Check.isTrue(pushText(mut chunked, "0\r\n\r\n"), "e")?;
+    let s = await run("GET /gathered HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    Check.equalBytes(chunked.view(), s.output.view())?;
+    Check.equalU64(5, s.writes.length as u64)?; // four of 256 KiB, then the last chunk
+    var known = Vector<u8>.create();
+    Check.isTrue(pushText(mut known, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 1048576\r\n\r\n") &&
+        pushBytes(mut known, all), "e")?;
+    let k = await run("GET /gatheredknown HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    Check.equalBytes(known.view(), k.output.view())?;
+    Check.equalU64(4, k.writes.length as u64)?;
+    // Off: each write sent at once, as Web ADR 0013 had it.
+    var off = quiet();
+    off.gatherBytes = 0;
+    let o = await run("GET /gatheredknown HTTP/1.1\r\nHost: x\r\n\r\n", 4096, off)?;
+    Check.equalBytes(known.view(), o.output.view())?;
+    Check.equalU64(64, o.writes.length as u64)?;
+    // HEAD: the length GET would send, and no content (RFC 9110 §9.3.2), then the next request's response.
+    var headed = Vector<u8>.create();
+    Check.isTrue(pushText(mut headed, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 1048576\r\n\r\n"), "e")?;
+    echoed("/a", "", mut headed)?;
+    let h = await run("HEAD /gatheredknown HTTP/1.1\r\nHost: x\r\n\r\nGET /a HTTP/1.1\r\nHost: x\r\n\r\n", 4096,
+        quiet())?;
+    return Check.equalBytes(headed.view(), h.output.view());
+}
+
+/// Web ADR 0026: `flush` sends what is gathered. Two writes of 16 KiB, a flush, two more: one chunk of 32 KiB
+/// (0x8000) at the flush, another at the end.
+@test
+async fn a_flush_sends_what_is_gathered() -> Result<void, TestFailure> {
+    let body = gatheredBody(2)?;
+    var expected = Vector<u8>.create();
+    Check.isTrue(pushText(mut expected, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ntransfer-encoding: chunked\r\n\r\n8000\r\n") &&
+        pushBytes(mut expected, body.view()) && pushText(mut expected, "\r\n8000\r\n") &&
+        pushBytes(mut expected, body.view()) && pushText(mut expected, "\r\n0\r\n\r\n"), "e")?;
+    let s = await run("GET /gatheredflush HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    Check.equalBytes(expected.view(), s.output.view())?;
+    Check.isTrue(s.writes.length >= 2, "the flush sent before the end")?;
+    // The first send is the head (58 bytes) and the first chunk (its size line, 32 KiB, CRLF), at the flush.
+    return Check.equalU64(58 + 6 + 32768 + 2, s.writes[0] as u64);
+}
+
 /// With the default limits every response carries `Date` (RFC 9110 §6.6.1) right after the status line: an
 /// IMF-fixdate of a second of the wall clock while the requests were served. The rejection carries it too.
 @test

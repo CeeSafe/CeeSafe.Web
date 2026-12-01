@@ -3,7 +3,7 @@
 **Status:** accepted 2026-12-01 (the owner: "I accept the ADR as written"): every question of §5 as
 recommended. Raised by httpserver's benchmark against Rust's servers and ASP.NET Core
 (httpserver's `docs/rust-aspnet-benchmark.md`), where Hyper, Axum and Actix Web answer `/stream` 1.8 to 2.4 times as
-often as httpserver over HTTP/1.1.
+often as httpserver over HTTP/1.1. Implemented (§6).
 **Scope:** `web_http`'s `Exchange` (`write`, `flush`, `finish`, the direct paths `sendDirect` and `streamDirect`),
 `Limits` (one field), and `web_proxy`'s relay of a response body. HTTP/1.1, HTTP/2 and HTTP/3 alike.
 
@@ -112,3 +112,45 @@ connection as payload, as `sendOwned`'s does.
    could wait for 256 KiB.
 3. Ask CeeSafe for a hook before a task parks (§3 C), so `flush` is needed less? Recommended: yes, as a separate
    CeeSafe ADR, after this is measured.
+
+## 6. Implementation and measurements (2026-12-01)
+
+Implemented as §2 decided (`web_http`'s `exchange.cee` and `limits.cee`, `web_proxy`'s `proxy.cee`), with these
+differences.
+
+- **The proxy flushes on a short read only for a body without a declared length** (§2.3 said on every short read).
+  On every one, a backend that declares 10 bytes, sends 4 and closes had its 4 bytes and the head sent at the short
+  read, so the proxy could only end the client's connection where `web_proxy`'s test
+  `a_short_upstream_body_before_the_head_is_502` expects a 502. Feeds, events and long polls stream chunked or until
+  close; a declared length is a body of known size, gathered as any other. The short read is not flushed either when
+  the body is known to have ended: `ClientResponse.ended()` (new, public) says so, at once for a declared length.
+- **Over a stream, a gather vector filled exactly waits for the next write**, so the response's last payload carries
+  END_STREAM (Web ADR 0024 §7) rather than an empty DATA frame after it; over HTTP/1.1 it is sent when full.
+- **Where it hooks in:** `sendPending` and `streamPending` send what is gathered first, so `flush`, `finish`,
+  `sendFile` and a full buffer keep the body's order without each being changed; a response never sent counts what
+  is gathered in the length `finish` declares.
+
+Tests: `web_http1` 42 (from 40): 64 writes of 16 KiB go out as four chunks of 256 KiB in five sends (four, then the
+last chunk), and with a declared length in four, where `gatherBytes` 0 gives 64 (the scripted transport records each
+send); HEAD of the same sends the head alone; a `flush` sends what is gathered (two chunks of 32 KiB, the first at the
+flush). `web_http2` 63 (from 62): 1 MiB written in 64 pieces arrives whole, in order and ended by its last DATA frame,
+over an open window and over one of 1 000 bytes opened by WINDOW_UPDATEs. `web_proxy` 31 (from 30): a chunked backend
+read 12 bytes at a time is passed on chunked as it came, where before it was held and sent with a length (the test fails
+without the flush). Every other test of `web_http`, `web_http1`, `web_http2`, `web_http3`, `web_proxy`, `web_client`,
+`web_sse`, `web_static` and `web_server` passes unchanged.
+
+Measured on the Xeon, httpserver's bench (CeeSafe.Web 61209ba before, this branch after; ceesafec 0.95.41), the builds
+alternated, two runs each, responses a second:
+
+| | Before | After | Hyper |
+|---|---:|---:|---:|
+| One CPU, HTTP/1.1 `/stream`, 16 connections | 1 223, 1 228 | **2 130, 2 145** | 3 044, 3 052 |
+| One CPU, h2c `/stream` | 956, 956 | **1 110, 1 128** | 1 386, 1 408 |
+| One CPU, h2c `/small` (not affected) | 30 963, 31 102 | 30 736, 31 167 | 64 117, 66 621 |
+| Four workers, HTTP/1.1 `/stream`, 16 connections | 2 717, 3 044 | **4 705, 5 723** | |
+| Four workers, HTTP/1.1 `/stream`, 128 connections | 3 000, 3 006 | **4 733, 4 927** | |
+| Four workers, h2c `/stream`, 16 and 128 connections | 2 609, 2 609; 2 118, 2 162 | 2 644, 2 767; 2 298, 2 422 | |
+
+`sendmsg` a response, HTTP/1.1 `/stream` (`strace -c`): **4**, from 64. In httpserver's benchmark against Rust's
+servers, those served HTTP/1.1 `/stream` at 5 394 to 7 412 a second with four CPUs. The h2c gain is smaller: a
+stream's payloads still cross to the connection in messages, Web ADR 0027's subject.

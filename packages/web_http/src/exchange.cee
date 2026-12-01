@@ -93,6 +93,9 @@ public struct Exchange<region r> {
     private trailerFields: HeaderBlock;
     /// The response's trailer fields, sent at its end (`trailer`).
     private responseTrailers: HeaderBlock;
+    /// A streamed body's large writes, gathered until `limits.gatherBytes` (Web ADR 0026); while it holds anything,
+    /// `pending` is empty and every write appends here, so the body keeps its order.
+    private gathered: Vector<u8>;
 
     /// An exchange for `request`, whose body is framed by `framing`. `carry` holds the bytes received after the head;
     /// `out` the responses not yet sent; `pending` and `response` are reset here. `keepAlive` is the request's own
@@ -160,6 +163,7 @@ public struct Exchange<region r> {
             done: false,
             upgraded: false,
             trailerLines: Vector<u8>.create(),
+            gathered: Vector<u8>.create(),
             trailerFields: HeaderBlock.create(),
             responseTrailers: HeaderBlock.create(),
         };
@@ -218,6 +222,7 @@ public struct Exchange<region r> {
             done: false,
             upgraded: false,
             trailerLines: Vector<u8>.create(),
+            gathered: Vector<u8>.create(),
             trailerFields: HeaderBlock.create(),
             responseTrailers: HeaderBlock.create(),
         };
@@ -535,18 +540,27 @@ public struct Exchange<region r> {
     public fn status(borrow this) -> StatusCode => this.response.status();
 
     /// Writes body bytes. They wait in the response buffer; a full buffer sends the head and the bytes so far. What is
-    /// left of a write at least as large as the buffer, once the buffer is empty, is not copied into it: over HTTP/1.1
-    /// it goes to the wire as it is, and over an HTTP/2 or HTTP/3 stream to the stream at once (Web ADR 0024 §2.1). An
-    /// isolated HTTP/1.1 request's (`relayed`) goes through the buffer, so its connection frames it as before.
+    /// left of a write at least as large as the buffer, once the buffer is empty, is gathered with the writes after it
+    /// up to `limits.gatherBytes` and sent together (Web ADR 0026): over HTTP/1.1 in one vectored send, the write that
+    /// fills them uncopied, and over an HTTP/2 or HTTP/3 stream as one payload. `flush` and the response's end send
+    /// what is gathered. With `gatherBytes` no larger than the buffer, such a write goes out at once, as Web ADRs 0013
+    /// and 0024 §2.1 had it. An isolated HTTP/1.1 request's (`relayed`) goes through the buffer, so its connection
+    /// frames it as before.
     public async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError> {
         if (this.done) {
             return Err(HandlerError.Internal);
         }
         var at: usize = 0;
         while (at < bytes.length) {
+            if (this.gathered.length > 0) {
+                return await this.gather(bytes[at..bytes.length]);
+            }
             if (this.pending.isEmpty() && bytes.length - at >= this.pending.capacity()) {
+                if (this.gathers()) {
+                    return await this.gather(bytes[at..bytes.length]);
+                }
                 if (!this.multiplexed) {
-                    return await this.sendDirect(bytes[at..bytes.length]);
+                    return await this.sendDirect(bytes[at..bytes.length], bytes[0..0]);
                 }
                 if (!this.relayed) {
                     return await this.streamDirect(bytes[at..bytes.length]);
@@ -760,7 +774,7 @@ public struct Exchange<region r> {
     /// not relayed, with nothing sent or buffered, no trailers, content allowed, and a body the buffer would not take.
     fn endsWithBody(borrow this, length: usize) -> bool =>
         this.multiplexed && !this.relayed && !this.done && !this.sent && this.pending.isEmpty() &&
-            length >= this.pending.capacity() && this.responseTrailers.count() == 0 &&
+            this.gathered.length == 0 && length >= this.pending.capacity() && this.responseTrailers.count() == 0 &&
             !Methods.same(this.request.method(), Method.Head) && this.response.status().allowsContent();
 
     /// `send` of a body the caller gives away (Web ADR 0024 §2.3): over an HTTP/2 stream with nothing written yet, the
@@ -775,7 +789,7 @@ public struct Exchange<region r> {
             this.done = true;
             return await this.stream.sendDataOwned(body, true);
         }
-        if (!this.multiplexed || this.relayed || this.done || !this.pending.isEmpty() ||
+        if (!this.multiplexed || this.relayed || this.done || !this.pending.isEmpty() || this.gathered.length > 0 ||
             body.length < this.pending.capacity()) {
             return await this.write(body.view());
         }
@@ -789,13 +803,72 @@ public struct Exchange<region r> {
         return await this.stream.sendDataOwned(body, false);
     }
 
-    /// HTTP/1.1, with `pending` empty: sends the head if it was not sent, then `body` with `out` in one vectored step,
-    /// framed as `sendPending` frames `pending`. `body` is not copied.
-    async fn sendDirect(borrow mut this, body: Slice<u8>) -> Result<void, HandlerError> {
+    /// Whether large writes are gathered (Web ADR 0026): `gatherBytes` larger than the buffer, not an isolated
+    /// HTTP/1.1 request's relay, and a response that has content to send (not HEAD, 204 or 304, whose writes are
+    /// counted and not sent).
+    fn gathers(borrow this) -> bool =>
+        !this.relayed && this.limits.gatherBytes > this.pending.capacity() &&
+            !Methods.same(this.request.method(), Method.Head) && this.response.status().allowsContent();
+
+    /// Gathers `bytes` (Web ADR 0026 §2.1). Below `gatherBytes` they are copied in and wait. Past it, over HTTP/1.1, what
+    /// is gathered and all of `bytes` go in one vectored send, `bytes` uncopied, and the vector is kept for what
+    /// follows; over a stream, the vector is filled to `gatherBytes` and given to the stream, and the rest gathered
+    /// anew.
+    async fn gather(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError> {
+        var at: usize = 0;
+        while (at < bytes.length) {
+            if (this.gathered.length == 0) {
+                match (this.gathered.reserve(this.limits.gatherBytes)) {
+                    Ok() => {}
+                    Err(_) => { return Err(HandlerError.Internal); }
+                }
+            }
+            let room = this.limits.gatherBytes - this.gathered.length;
+            let rest = bytes.length - at;
+            // Over a stream, a vector filled exactly waits for more, so the response's last payload can carry its end
+            // (Web ADR 0024 §7) rather than an empty DATA frame after it.
+            if (rest < room || (this.multiplexed && rest == room)) {
+                match (this.gathered.extend(bytes[at..bytes.length])) {
+                    Ok() => {}
+                    Err(_) => { return Err(HandlerError.Internal); }
+                }
+                return Ok();
+            }
+            if (!this.multiplexed) {
+                var held = replace(mut this.gathered, Vector<u8>.create());
+                let sent = await this.sendDirect(held.view(), bytes[at..bytes.length]);
+                held.clear();
+                this.gathered = held;
+                return sent;
+            }
+            match (this.gathered.extend(bytes[at..at + room])) {
+                Ok() => {}
+                Err(_) => { return Err(HandlerError.Internal); }
+            }
+            at += room;
+            await this.streamGathered(false)?;
+        }
+        return Ok();
+    }
+
+    /// Over a stream, what is gathered as one payload (the head first, if not sent), ending the response if `end`. The
+    /// vector goes to the stream, which moves it to the connection (Web ADR 0024 §2.3); a new one gathers what follows.
+    async fn streamGathered(borrow mut this, end: bool) -> Result<void, HandlerError> {
+        if (!this.sent) {
+            await this.streamHead(this.response.contentLength(), false, true)?;
+        }
+        let payload = replace(mut this.gathered, Vector<u8>.create());
+        this.written += payload.length as u64;
+        return await this.stream.sendDataOwned(payload, end);
+    }
+
+    /// HTTP/1.1, with `pending` empty: sends the head if it was not sent, then `first` and `second` with `out` in one
+    /// vectored step, framed as `sendPending` frames `pending` (one chunk for both). Neither is copied.
+    async fn sendDirect(borrow mut this, first: Slice<u8>, second: Slice<u8>) -> Result<void, HandlerError> {
         if (!this.sent) {
             await this.sendHead(this.response.contentLength())?;
         }
-        let n = body.length;
+        let n = first.length + second.length;
         if (n == 0) {
             return Ok();
         }
@@ -831,11 +904,15 @@ public struct Exchange<region r> {
         let crlf = "\r\n";
         let crlfBytes = crlf.bytes();
         let tail = if (chunked) crlfBytes else crlfBytes[0..0];
-        let first = match (IoParts.of(this.out.readable()).then(body)) {
+        let head = match (IoParts.of(this.out.readable()).then(first)) {
             Some(p) => p,
             null => { return Err(HandlerError.Internal); },
         };
-        let parts = match (first.then(tail)) {
+        let body = match (head.then(second)) {
+            Some(p) => p,
+            null => { return Err(HandlerError.Internal); },
+        };
+        let parts = match (body.then(tail)) {
             Some(p) => p,
             null => { return Err(HandlerError.Internal); },
         };
@@ -855,6 +932,14 @@ public struct Exchange<region r> {
     async fn sendPending(borrow mut this) -> Result<void, HandlerError> {
         if (this.multiplexed) {
             return await this.streamPending(false);
+        }
+        if (this.gathered.length > 0) {
+            // What is gathered goes first (Web ADR 0026); `pending` is empty while it holds anything.
+            var held = replace(mut this.gathered, Vector<u8>.create());
+            let sent = await this.sendDirect(held.view(), held.view()[0..0]);
+            held.clear();
+            this.gathered = held;
+            sent?;
         }
         if (!this.sent) {
             await this.sendHead(this.response.contentLength())?;
@@ -1025,8 +1110,12 @@ public struct Exchange<region r> {
         return await this.stream.sendData(body, false);
     }
 
-    /// A stream's buffered body as DATA (the head first, if not sent), ending the response if `end`.
+    /// A stream's buffered body as DATA (the head first, if not sent), ending the response if `end`. What is gathered
+    /// goes instead, as one payload (Web ADR 0026); `pending` is empty while it holds anything.
     async fn streamPending(borrow mut this, end: bool) -> Result<void, HandlerError> {
+        if (this.gathered.length > 0) {
+            return await this.streamGathered(end);
+        }
         if (!this.sent) {
             await this.streamHead(this.response.contentLength(), false, true)?;
         }
@@ -1138,7 +1227,7 @@ public struct Exchange<region r> {
             BodyState.Done => true,
             _ => false,
         };
-        if (this.sent || this.done || !is11 || !noBody || this.pending.length() > 0) {
+        if (this.sent || this.done || !is11 || !noBody || this.pending.length() > 0 || this.gathered.length > 0) {
             return Err(HandlerError.Internal);
         }
         this.response.setStatus(Status.switchingProtocols());
@@ -1231,9 +1320,9 @@ public struct Exchange<region r> {
             }
             let length = match (this.response.contentLength()) {
                 Some(n) => n,
-                null => this.pending.length() as u64,
+                null => (this.pending.length() + this.gathered.length) as u64,
             };
-            if (bodyless || (this.pending.length() == 0 && !trailing)) {
+            if (bodyless || (this.pending.length() == 0 && this.gathered.length == 0 && !trailing)) {
                 this.pending.clear();
                 return await this.streamHead(Some(length), true, true);
             }
@@ -1247,7 +1336,7 @@ public struct Exchange<region r> {
             let trailing = this.responseTrailers.count() > 0 && !bodyless;
             let length = match (this.response.contentLength()) {
                 Some(n) => Some(n),
-                null => if (trailing) null else Some(this.pending.length() as u64),
+                null => if (trailing) null else Some((this.pending.length() + this.gathered.length) as u64),
             };
             await this.sendHead(length)?;
         }

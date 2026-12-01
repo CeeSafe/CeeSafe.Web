@@ -219,6 +219,25 @@ impl Application for App {
             let block = [120u8; 40000];
             return await exchange.write(block[..]);
         }
+        // Web ADR 0026: 64 writes of 16 KiB (byte i of each is 'a' + i % 26), with no length, with one declared, or
+        // with a flush after the second.
+        if (Ascii.equals(p, "/gathered") || Ascii.equals(p, "/gatheredknown") || Ascii.equals(p, "/gatheredflush")) {
+            if (Ascii.equals(p, "/gatheredknown")) {
+                exchange.setContentLength(1048576);
+            }
+            var piece = [0u8; 16384];
+            for (i in 0..16384) {
+                piece[i] = truncate<u8>(97 + i % 26);
+            }
+            let count: usize = if (Ascii.equals(p, "/gatheredflush")) 4 else 64;
+            for (k in 0..count) {
+                await exchange.write(piece[..])?;
+                if (k == 1 && Ascii.equals(p, "/gatheredflush")) {
+                    await exchange.flush()?;
+                }
+            }
+            return Ok();
+        }
         if (Ascii.equals(p, "/big") || Ascii.equals(p, "/bigknown")) {
             if (Ascii.equals(p, "/bigknown")) {
                 exchange.setContentLength(20000);

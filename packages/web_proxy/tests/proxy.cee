@@ -303,6 +303,23 @@ async fn a_get_is_retried_on_the_other_backend() -> Result<void, TestFailure> {
     return Check.isTrue(has(out.view(), "\r\n\r\nsecond"), "its body");
 }
 
+/// Web ADR 0026 §2.3: a body without a declared length whose bytes come a few at a time (a feed, events) is passed on
+/// as they come: each short read is flushed, so the client gets it chunked as it arrived, not held and sent at the end
+/// with a length; the body is whole.
+@test
+async fn a_trickling_upstream_body_is_passed_on_as_it_comes() -> Result<void, TestFailure> {
+    let scripts = channel<MockTransport>(1)?;
+    let upstream = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n";
+    queued(scripts, mock(upstream)?.withChunk(12))?;
+    let server = proxyServer(scripts, 1)?;
+    let out = await served(server, "GET /feed HTTP/1.1\r\nhost: example.com\r\n\r\n")?;
+    let view = out.view();
+    Check.isTrue(has(view, "transfer-encoding: chunked"), "relayed as it came, chunked")?;
+    Check.isTrue(!has(view, "content-length"), "not held for a length")?;
+    Check.isTrue(has(view, "hello"), "the first piece")?;
+    return Check.isTrue(has(view, "world") && has(view, "\r\n0\r\n\r\n"), "the second piece, and the end");
+}
+
 /// §3.7: an upstream that ends its body short before anything reached the client is a 502, not a truncated 200
 /// (the four bytes were still in the exchange's buffer); the connection goes on.
 @test

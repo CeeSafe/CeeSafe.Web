@@ -740,6 +740,13 @@ async fn relay(
         }
         if (!head) {
             await exchange.write(buffer[0..n])?;
+            // A short read of a body without a declared length (a feed, events, a long poll): the backend has nothing
+            // more for now, so what waits goes to the client, as it comes; a fast one is gathered (Web ADR 0026 §2.3).
+            // A declared length keeps its bytes until the buffer fills or the end, so a body cut short before anything
+            // reached the client is still a 502.
+            if (n < buffer.length && length.isNull() && !response.ended()) {
+                await exchange.flush()?;
+            }
         }
     }
     let trailers = response.trailers();

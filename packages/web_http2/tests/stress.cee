@@ -322,6 +322,16 @@ async fn a_mebibyte_over_an_open_window_and_a_small_one() -> Result<void, TestFa
     return wholeAndInOrder(small, 1048576, "owned, small window: ended");
 }
 
+/// Web ADR 0026: a body streamed in 64 writes of 16 KiB is gathered into payloads of 256 KiB, and arrives whole, in
+/// order, ended by its last DATA frame, over an open window and over a small one opened by WINDOW_UPDATEs.
+@test
+async fn a_streamed_body_is_gathered_whole_and_in_order() -> Result<void, TestFailure> {
+    let open = await bodyOf("/pieces", "000400100000", "", "000f0001")?;
+    wholeAndInOrder(open, 1048576, "pieces, open window: ended")?;
+    let small = await bodyOf("/pieces", "0004000003e8", "000ffc18", "000f0001")?;
+    return wholeAndInOrder(small, 1048576, "pieces, small window: ended");
+}
+
 @test
 async fn a_body_written_whole_is_not_sent_for_head_or_204() -> Result<void, TestFailure> {
     // HEAD of 20 000 bytes written whole: the head, no DATA bytes, the stream ended (RFC 9110 §9.3.2).

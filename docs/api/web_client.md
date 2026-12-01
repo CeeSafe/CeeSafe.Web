@@ -330,6 +330,15 @@ public fn isHttp2(borrow this) -> bool
 
 Whether the response came over HTTP/2.
 
+### ClientResponse.ended
+
+```ceesafe
+public fn ended(borrow this) -> bool
+```
+
+Whether the body's end has been read, so `read` gives 0. Known as soon as the last byte of a declared length is
+read; for a chunked body or an HTTP/2 stream, perhaps only once `read` has returned 0.
+
 ### ClientResponse.read
 
 ```ceesafe

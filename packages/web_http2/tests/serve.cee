@@ -262,6 +262,18 @@ impl Application for Site {
             }
             return await exchange.send(Status.ok(), body.view());
         }
+        if (Ascii.equals(p, "/pieces")) {
+            // Web ADR 0026: 1 MiB of `patterned` in 64 writes of 16 KiB, gathered into payloads of 256 KiB.
+            let body = match (patterned(1048576)) {
+                Ok(b) => b,
+                Err(_) => { return Err(HandlerError.Internal); },
+            };
+            exchange.setStatus(Status.ok());
+            for (k in 0..64) {
+                await exchange.write(body.view()[k * 16384..(k + 1) * 16384])?;
+            }
+            return Ok();
+        }
         if (Ascii.equals(p, "/sent-trailer")) {
             // Web ADR 0024 §7: a `send` that ended its stream takes no trailer.
             let body = match (patterned(20000)) {

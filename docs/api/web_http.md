@@ -601,9 +601,12 @@ public async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, Handler
 ```
 
 Writes body bytes. They wait in the response buffer; a full buffer sends the head and the bytes so far. What is
-left of a write at least as large as the buffer, once the buffer is empty, is not copied into it: over HTTP/1.1
-it goes to the wire as it is, and over an HTTP/2 or HTTP/3 stream to the stream at once (Web ADR 0024 §2.1). An
-isolated HTTP/1.1 request's (`relayed`) goes through the buffer, so its connection frames it as before.
+left of a write at least as large as the buffer, once the buffer is empty, is gathered with the writes after it
+up to `limits.gatherBytes` and sent together (Web ADR 0026): over HTTP/1.1 in one vectored send, the write that
+fills them uncopied, and over an HTTP/2 or HTTP/3 stream as one payload. `flush` and the response's end send
+what is gathered. With `gatherBytes` no larger than the buffer, such a write goes out at once, as Web ADRs 0013
+and 0024 §2.1 had it. An isolated HTTP/1.1 request's (`relayed`) goes through the buffer, so its connection
+frames it as before.
 
 ### Exchange.sendFile
 
@@ -1084,6 +1087,7 @@ public struct Limits {
     public minBodyRate: u64;
     public minBodyRateGraceMs: u64;
     public writeBufferBytes: usize;
+    public gatherBytes: usize;
     public sendDate: bool;
     public isolateRequests: bool;
 }
@@ -1099,7 +1103,7 @@ public fn defaults() -> Limits
 
 8 KiB request line, 16 KiB head, 64 fields, 8 MiB body, 256-byte chunk extensions, 4 KiB trailers, 64 KiB
 drain; 10 s for a head, 60 s idle, 1 s of an idle connection's linger in a drain, 30 s per write; 240 B/s after 5 s (Kestrel's minimum rate); 16 KiB of
-output per flush; `Date` sent; requests not isolated.
+output per flush, 256 KiB of a streamed body gathered; `Date` sent; requests not isolated.
 
 ## enum Method
 
