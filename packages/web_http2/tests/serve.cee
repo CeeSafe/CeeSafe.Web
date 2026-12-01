@@ -246,7 +246,8 @@ impl Application for Site {
             return Ok();
         }
         // Web ADR 0024: `/whole/<n>` sends n bytes of `patterned` with `send`, `/owned/<n>` the same with `sendOwned`;
-        // `/nocontent` writes 20 000 bytes under a 204, which are counted and not sent.
+        // `/nocontent` writes 20 000 bytes under a 204, which are counted and not sent; `/sent-trailer` sends 20 000
+        // bytes, then adds a trailer, which must be refused.
         let p = path.bytes();
         let whole = p.startsWith("/whole/".bytes());
         let owned = p.startsWith("/owned/".bytes());
@@ -261,6 +262,18 @@ impl Application for Site {
             }
             return await exchange.send(Status.ok(), body.view());
         }
+        if (Ascii.equals(p, "/sent-trailer")) {
+            // Web ADR 0024 §7: a `send` that ended its stream takes no trailer.
+            let body = match (patterned(20000)) {
+                Ok(b) => b,
+                Err(_) => { return Err(HandlerError.Internal); },
+            };
+            await exchange.send(Status.ok(), body.view())?;
+            return match (exchange.trailer("x-sum", "1".bytes())) {
+                Ok() => Err(HandlerError.Io(NetError.Reset)),
+                Err(_) => Ok(),
+            };
+        }
         if (Ascii.equals(p, "/nocontent")) {
             let body = match (patterned(20000)) {
                 Ok(b) => b,
@@ -272,7 +285,11 @@ impl Application for Site {
         return await exchange.send(Status.ok(), "hello".bytes());
     }
 
-    async fn beforeHead(borrow this, request: borrow Request, head: borrow mut ResponseHead) -> Result<void, HandlerError> =>
+    async fn beforeHead(
+        borrow this,
+        request: borrow Request,
+        head: borrow mut ResponseHead,
+    ) -> Result<void, HandlerError> =>
         Ok();
 }
 
@@ -281,11 +298,19 @@ async fn served(input: borrow Vector<u8>, closeAfterMs: u64) -> Result<Vector<u8
     await servedAs(input, closeAfterMs, 0, false, 0, false, 0);
 
 /// `served`, with the server's drain started after `drainAfterMs` (0: never).
-async fn servedDraining(input: borrow Vector<u8>, closeAfterMs: u64, drainAfterMs: u64) -> Result<Vector<u8>, TestFailure> =>
+async fn servedDraining(
+    input: borrow Vector<u8>,
+    closeAfterMs: u64,
+    drainAfterMs: u64,
+) -> Result<Vector<u8>, TestFailure> =>
     await servedAs(input, closeAfterMs, drainAfterMs, false, 0, false, 0);
 
 /// `served`, with a client that half-closes after `closeAfterMs` and keeps reading until `goneAfterMs` (0: always).
-async fn servedHalfClosed(input: borrow Vector<u8>, closeAfterMs: u64, goneAfterMs: u64) -> Result<Vector<u8>, TestFailure> =>
+async fn servedHalfClosed(
+    input: borrow Vector<u8>,
+    closeAfterMs: u64,
+    goneAfterMs: u64,
+) -> Result<Vector<u8>, TestFailure> =>
     await servedAs(input, closeAfterMs, 0, true, goneAfterMs, false, 0);
 
 /// `served`, with the server's `Date` on.
@@ -550,7 +575,9 @@ async fn a_read_completed_as_it_was_cancelled_keeps_its_bytes() -> Result<void, 
 async fn remaining_is_the_declared_length() -> Result<void, TestFailure> {
     var bytes = Vector<u8>.create();
     preface(mut bytes)?;
-    let post = blockOf(":method: POST\n:scheme: https\n:path: /remaining\n:authority: example.test\ncontent-length: 6\n")?;
+    let post = blockOf(
+        ":method: POST\n:scheme: https\n:path: /remaining\n:authority: example.test\ncontent-length: 6\n",
+    )?;
     frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders(), 1, post.view())?;
     frame(mut bytes, FrameTypes.data(), 0, 1, "abc".bytes())?;
     frame(mut bytes, FrameTypes.data(), FrameFlags.endStream(), 1, "def".bytes())?;

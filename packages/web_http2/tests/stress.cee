@@ -11,6 +11,7 @@ struct Tally {
     heads: [u32; 256];
     bytes: [u64; 256];
     ended: [bool; 256];
+    emptyData: [u32; 256];
     goAways: u32;
     lastStream: u32;
     resets: u32;
@@ -22,6 +23,7 @@ fn tally(out: borrow Vector<u8>) -> Result<Tally, TestFailure> {
         heads: [0u32; 256],
         bytes: [0u64; 256],
         ended: [false; 256],
+        emptyData: [0u32; 256],
         goAways: 0,
         lastStream: 0,
         resets: 0,
@@ -47,8 +49,12 @@ fn tally(out: borrow Vector<u8>) -> Result<Tally, TestFailure> {
                 t.heads[id] += 1;
             } else if (h.kind == FrameTypes.data()) {
                 t.bytes[id] += n as u64;
+                if (n == 0) {
+                    t.emptyData[id] += 1;
+                }
             }
-            if ((h.kind == FrameTypes.headers() || h.kind == FrameTypes.data()) && h.flags & FrameFlags.endStream() != 0) {
+            if ((h.kind == FrameTypes.headers() || h.kind == FrameTypes.data()) &&
+                h.flags & FrameFlags.endStream() != 0) {
                 t.ended[id] = true;
             }
         }
@@ -146,7 +152,13 @@ async fn half_closed_client_gets_every_response() -> Result<void, TestFailure> {
     preface(mut bytes)?;
     let slow = getBlock("/slow")?;
     for (k in 0..3u32) {
-        frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 2 * k + 1, slow.view())?;
+        frame(
+            mut bytes,
+            FrameTypes.headers(),
+            FrameFlags.endHeaders() | FrameFlags.endStream(),
+            2 * k + 1,
+            slow.view(),
+        )?;
     }
     let start = Timer.now();
     let out = await servedHalfClosed(bytes, 50, 0)?;
@@ -172,7 +184,13 @@ async fn half_closed_client_that_goes_is_found_by_a_probe() -> Result<void, Test
     preface(mut bytes)?;
     let stall = getBlock("/stall")?;
     for (k in 0..10u32) {
-        frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 2 * k + 1, stall.view())?;
+        frame(
+            mut bytes,
+            FrameTypes.headers(),
+            FrameFlags.endHeaders() | FrameFlags.endStream(),
+            2 * k + 1,
+            stall.view(),
+        )?;
     }
     let start = Timer.now();
     let out = await servedHalfClosed(bytes, 50, 500)?;
@@ -220,7 +238,12 @@ async fn a_response_through_window_updates() -> Result<void, TestFailure> {
 /// Web ADR 0024: what `path` answers on stream 1, its client's SETTINGS `settings` (hex, empty for none) and, after
 /// the request, a WINDOW_UPDATE of `streamWindow` on it and of `connectionWindow` on the connection (hex, empty for
 /// none).
-async fn bodyOf(path: StringView, settings: StringView, streamWindow: StringView, connectionWindow: StringView) -> Result<Vector<u8>, TestFailure> {
+async fn bodyOf(
+    path: StringView,
+    settings: StringView,
+    streamWindow: StringView,
+    connectionWindow: StringView,
+) -> Result<Vector<u8>, TestFailure> {
     var bytes = Vector<u8>.create();
     preface(mut bytes)?;
     if (settings.length > 0) {
@@ -237,14 +260,27 @@ async fn bodyOf(path: StringView, settings: StringView, streamWindow: StringView
     return await served(bytes, 300);
 }
 
-/// The DATA of stream 1 in `out` is `n` patterned bytes, ended, in frames of at most 16 384 bytes.
+/// The DATA of stream 1 in `out` is `n` patterned bytes, ended by its last DATA frame (no empty one after it, Web ADR
+/// 0024 §7), in frames of at most 16 384 bytes.
 fn wholeAndInOrder(out: borrow Vector<u8>, n: usize, what: StringView) -> Result<void, TestFailure> {
     let expected = grewTo(patterned(n))?;
     let body = dataOf(out, 1)?;
     Check.equalBytes(expected.view(), body.view())?;
     let t = tally(out)?;
     Check.isTrue(t.ended[1], what)?;
+    Check.equalU64(0, t.emptyData[1] as u64)?;
     return Check.isTrue(t.largest <= 16384, "frames within SETTINGS_MAX_FRAME_SIZE");
+}
+
+@test
+async fn a_trailer_after_a_send_that_ended_the_stream_is_refused() -> Result<void, TestFailure> {
+    // Web ADR 0024 §7: `send` of 20 000 bytes ends the stream with its last DATA frame; the handler's `trailer` after
+    // it is `Internal`, and the response is whole: one head, the body, no trailer HEADERS, no reset.
+    let out = await bodyOf("/sent-trailer", "", "", "")?;
+    wholeAndInOrder(out, 20000, "sent: ended")?;
+    let t = tally(out)?;
+    Check.equalU64(1, t.heads[1] as u64)?;
+    return Check.equalU64(0, t.resets as u64);
 }
 
 fn grewTo(r: Result<Vector<u8>, AllocError>) -> Result<Vector<u8>, TestFailure> => match (r) {

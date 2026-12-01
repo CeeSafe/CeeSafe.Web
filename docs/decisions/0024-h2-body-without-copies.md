@@ -3,7 +3,8 @@
 **Status:** accepted 2026-12-01 (the owner: "Yes, I accept the ADRs as written. Go ahead"): every question of §5 as
 recommended. Raised by httpserver's benchmark against Elixir on the Xeon (its
 `docs/elixir-benchmark.md`, "With ceesafec 0.95.38"), where h2c `/64k` at 128 connections is the one route at which
-httpserver only matches Bandit.
+httpserver only matches Bandit. **Amended** 2026-12-01 (§7, the owner: "4 frames + end with body"): `send` and
+`sendOwned` end the stream with the body's last DATA frame.
 **Scope:** `web_http`'s `Exchange` (`write` on a multiplexed stream), `web_http2`'s stream port (`sendData`), its
 engine (`H2Connection.sendData`, `output`) and its serving loop (`writeOutput`); the same for `web_http3` where its
 engine buffers alike (§2.4). No public API change except the optional `Exchange.sendOwned` of §2.3.
@@ -119,3 +120,46 @@ Measured on the Xeon (httpserver's bench, four workers on CPUs 0, 1, 4, 5, h2loa
 of ADRs 0289 and 0290 for both): h2c `/64k` 22 014 to 22 247 responses a second before, **31 198 to 31 243** after
 (+41 %; Bandit 21 365 in httpserver's last run); h2c `/stream` (1 MiB) 1 737 to 1 758 before, **2 132 to 2 154**
 after (+22 %; Bandit 1 356).
+
+## 7. Amendment: a whole body ends its stream (2026-12-01)
+
+httpserver's benchmark against Bandit, run again on the Xeon with the released ceesafec 0.95.41 and CeeSafe.Web at
+8b76973 (its `bench/elixir/results/2026-12-01-rq-0541/`), showed §6's four-frame grant cost h2c `/64k` on one
+connection 22 to 25 % (5 582 responses a second, from 7 404), while it gained at 16 and 128 connections.
+
+**What it was not.** Not the socket's send buffer: `strace` of the worker showed every 64 KiB write taken whole (one
+`sendmsg` of 65 584 bytes, eight parts), no partial write and no wait for room. A grant of one frame for a stream's
+first grant and four after it (a ramp) did not bring it back either (5 676 to 6 716). With one frame at a time the
+server copies the next piece while the client parses the last; with four, the client waits for all 64 KiB. On one
+connection that overlap is the difference; with more connections the other streams fill it.
+
+**What the traces also showed.** Each response ended with a DATA frame of its own, empty, with END_STREAM: `send`
+wrote the body and `finish`, after the handler returned, ended the stream, one more message to the connection's task
+and one more system call (`sendmsg` of 9 bytes) a response.
+
+**Decision.** `Exchange.send` and `sendOwned`, over an HTTP/2 or HTTP/3 stream that is not relayed (Web ADR 0017),
+with nothing sent or buffered, no trailers, content allowed (not HEAD, not 1xx, 204 or 304) and a body at least as
+large as the response buffer, send the head and the body with END_STREAM on its last DATA frame, and the response is
+done. Smaller bodies already ended so (they wait in the buffer, and `finish` sends them with the end). Consequences:
+trailers must be added before such a `send` (a `trailer` after it is `Internal`, as is a `write`: the response has
+ended); over HTTP/1.1 nothing changes. The grant stays four frames.
+
+**Tests** (`web_http2`, 62, from 61): bodies of 16 383, 16 384, 16 385 and 60 000 bytes and 1 MiB through `send` and
+`sendOwned` now also have no empty DATA frame (the end rides the last one); a `trailer` after a `send` of 20 000
+bytes is refused, the response whole, with one head and no reset. The three fail against the code before.
+
+**Measured** (the Xeon, httpserver's bench, four workers on CPUs 0, 1, 4, 5, h2load on 2, 3, 6, 7, 6 s after a 1 s
+warm-up, the builds alternated, two runs each), responses a second, §6 against this amendment:
+
+| h2c route | Connections | §6 (grant 4) | Ends with its body |
+|---|---|---|---|
+| `/64k` | 1 | 6 393, 5 217 | 5 016, 5 111 |
+| `/64k` | 16 | 30 391, 33 712 | **40 415, 39 596** |
+| `/64k` | 128 | 26 944, 27 145 | **32 684, 33 789** |
+| `/4k` | 128 | 67 030, 69 408 | 68 808, 68 315 |
+| `/stream` (1 MiB) | 128 | 2 115, 2 135 | 2 136, 2 128 |
+
+`/64k` at 128 connections: +23 % over §6 and +50 % over the 22 014 to 22 247 before this ADR (Bandit 21 153). `/4k`
+(below the buffer) and `/stream` (written in pieces) do not take the new path and do not move. One connection stays
+where §6 left it, within that row's noise, and 25 to 35 % below a grant of one frame (7 827 to 7 950 in the same
+session): the price of the four-frame grant, accepted.

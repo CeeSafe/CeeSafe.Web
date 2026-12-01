@@ -513,7 +513,8 @@ Adds a trailer field to the response (RFC 9110 §6.5), sent after its content: o
 stream, over HTTP/1.1 in the last chunk of a chunked response. A response with a declared length over HTTP/1.1
 has nowhere to put trailers (RFC 9112 §7.1.2), so they are dropped, as for a response without content. A name
 that is not a token, a value with a control byte, and the fields that frame or route a message
-(`content-length`, `transfer-encoding`, `host`, `connection`, `te`, `trailer`) are `Internal`.
+(`content-length`, `transfer-encoding`, `host`, `connection`, `te`, `trailer`) are `Internal`, as is a trailer
+after the response ended (a `send` that ended its stream, Web ADR 0024 §7).
 
 ### Exchange.readToEnd
 
@@ -652,7 +653,10 @@ of the response follows chunked unless a length was declared.
 public async fn send(borrow mut this, status: StatusCode, body: Slice<u8>) -> Result<void, HandlerError>
 ```
 
-Sets `status`, the length of `body`, writes it: a whole small response in one call.
+Sets `status`, the length of `body`, writes it: a whole response in one call. Over an HTTP/2 or HTTP/3 stream
+with nothing written yet and no trailers, a body at least as large as the response buffer ends the response
+with its last DATA frame (Web ADR 0024 §7): trailers must be added before `send`, and a later `write` or
+`trailer` is `Internal`. Elsewhere the response ends when the handler returns, as after `write`.
 
 ### Exchange.sendOwned
 
@@ -662,7 +666,7 @@ public async fn sendOwned(borrow mut this, status: StatusCode, body: Vector<u8>)
 
 `send` of a body the caller gives away (Web ADR 0024 §2.3): over an HTTP/2 stream with nothing written yet, the
 bytes go to the connection without a copy when one grant of its window covers them (up to four frames, 64 KiB at
-the default frame size); otherwise as `send`.
+the default frame size); otherwise as `send`. It ends the response with its body as `send` does (§7).
 
 ### Exchange.switchProtocols
 
