@@ -581,7 +581,10 @@ async fn nextEvent(crashes: borrow Channel<TaskCrash>, finished: borrow Channel<
 }
 
 /// What happened to the connections the accepting task keeps: a finished one's closer is dropped, a crashed one's is
-/// shut first, so the peer sees the end.
+/// shut first, so the peer sees the end, and its descriptor closed (CeeSafe ADR 0289, Web ADR 0025), which the crash
+/// would otherwise leave open for the life of the process.
+/// Safety: a connection's stream is given to its isolated task alone, and never leaves it: the handler serves it in
+/// that task, HTTP/2 and HTTP/3 streams reach it through channels, and isolated requests are units inside that task's.
 fn settle(kept: borrow mut Vector<Isolated>, crash: TaskCrash?, done: u64?, counters: borrow Counters) {
     match (done) {
         Some(n) => {
@@ -603,6 +606,7 @@ fn settle(kept: borrow mut Vector<Isolated>, crash: TaskCrash?, done: u64?, coun
                     match (borrow kept[i].closer) {
                         Some(closer) => {
                             let _ = closer.shutdown();
+                            let _ = unsafe { closer.closeCrashed(borrow c) };
                         }
                         null => {}
                     }

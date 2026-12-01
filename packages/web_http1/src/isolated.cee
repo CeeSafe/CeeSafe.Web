@@ -78,7 +78,7 @@ fn makeKit(limits: borrow Limits) -> Result<RequestKit, NetError> {
     let carry = buffer(16)?;
     let out = buffer(16)?;
     let pending = buffer(limits.writeBufferBytes)?;
-    let response = match (ResponseHead.create(4096)) {
+    let response = match (ResponseHead.create(RESPONSE_HEAD_BYTES)) {
         Ok(h) => h,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };
@@ -92,6 +92,15 @@ fn makeKit(limits: borrow Limits) -> Result<RequestKit, NetError> {
         held: held,
     });
 }
+
+/// The bytes of `kit`'s buffers, as their capacities: what a request that crashes keeps of it, which the connection
+/// allocated, so the request's own budget does not count it unless told (`Isolation.given`, CeeSafe ADR 0290).
+fn kitBytes(kit: borrow RequestKit) -> u64 =>
+    (kit.head.capacity + kit.carry.capacity() + kit.out.capacity() + kit.pending.capacity() + RESPONSE_HEAD_BYTES +
+        kit.held.body.capacity) as u64;
+
+/// The room `makeKit` gives a response head.
+const RESPONSE_HEAD_BYTES: usize = 4096;
 
 /// What a request's task needs of its connection's context, owned (an isolated task holds no loan).
 struct RequestContext {
@@ -409,9 +418,15 @@ async fn relayRequest(
     let tc = toConnection.clone();
     let tr = toRequest.clone();
     let copied: Limits = limits;
+    let given = kitBytes(borrow kit);
     let task = match (await set.spawnIsolated(NetError.Reset, async move () =>
         await requestTask(shared, context, hasBody, tr, tc, copied, kit))) {
-        Ok(t) => t,
+        Ok(t) => {
+            // The kit is the connection's allocation, moved into the request: counted if the request crashes
+            // (CeeSafe ADR 0290, Web ADR 0025).
+            Isolation.given(t, given);
+            t
+        },
         Err(_) => {
             // No room to isolate it: refused, as a server that cannot take a request now (RFC 9110 §15.6.4).
             if (await ex.respondError(Status.serviceUnavailable(), true)) {

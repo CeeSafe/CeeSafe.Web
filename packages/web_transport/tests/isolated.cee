@@ -331,19 +331,32 @@ async fn trapOverTcpChecks() -> Result<void, TestFailure> {
     return Ok();
 }
 
-// Sync, as the other TCP tests, to count descriptors: each crashed connection's socket is leaked (CeeSafe ADR 0175
-// §2.4), so the process holds exactly two more afterwards (the probe's are closed).
+// Sync, as the other TCP tests, to count descriptors. Each crashed connection's socket, which CeeSafe ADR 0175 §2.4
+// leaked, is closed by the server once it is shut (CeeSafe ADR 0289, Web ADR 0025), so the process holds no more
+// afterwards than before (the probes' are closed too); where closers cannot be made (the interpreter), both stay open,
+// as before Web ADR 0025.
 @test
 fn isolated_trap_over_tcp() -> Result<void, TestFailure> {
+    let closes = match (Async.run(closersWork())) {
+        Ok(c) => c,
+        Err(failure) => { return Err(failure); },
+    };
     let before = openDescriptors();
     match (Async.run(trapOverTcpChecks())) {
         Ok() => {}
         Err(failure) => { return Err(failure); }
     }
+    let leaked: usize = if (closes) 0 else 2;
     match (before) {
         Some(b) => {
             match (openDescriptors()) {
-                Some(after) => { Check.isTrue(after == b + 2, "two descriptors leaked: the crashed connections' sockets")?; }
+                Some(after) => {
+                    Check.isTrue(
+                        after == b + leaked,
+                        if (closes) "no descriptor leaked: the crashed connections' sockets closed" else
+                            "two descriptors leaked: no closer here",
+                    )?;
+                }
                 null => {}
             }
         }

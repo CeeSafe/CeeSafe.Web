@@ -41,6 +41,14 @@ struct StreamKit {
 /// The most kits a connection keeps for its next streams.
 const KITS_KEPT: usize = 16;
 
+/// The room `makeKit` gives a response head.
+const RESPONSE_HEAD_BYTES: usize = 4096;
+
+/// The bytes of `kit`'s buffers, as their capacities: what a stream task that crashes keeps of it, which the
+/// connection allocated, so the task's own budget does not count it unless told (`Isolation.given`, CeeSafe ADR 0290).
+fn kitBytes(kit: borrow StreamKit) -> u64 =>
+    (kit.carry.capacity() + kit.out.capacity() + kit.pending.capacity() + RESPONSE_HEAD_BYTES) as u64;
+
 fn makeKit(limits: Limits) -> Result<StreamKit, NetError> {
     let carry = match (OwnedBuffer.create(16)) {
         Ok(b) => b,
@@ -54,7 +62,7 @@ fn makeKit(limits: Limits) -> Result<StreamKit, NetError> {
         Ok(b) => b,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };
-    let response = match (ResponseHead.create(4096)) {
+    let response = match (ResponseHead.create(RESPONSE_HEAD_BYTES)) {
         Ok(h) => h,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };
@@ -413,12 +421,16 @@ fn startStream(
     let rp = replies.clone();
     // Isolated (Web ADR 0016 §2.3): a trap in the application's handler ends this task alone, and the connection
     // resets the stream (`crashed`). A full set refuses the stream, as RFC 9113 §8.7 allows.
+    let given = kitBytes(borrow kit);
     let started = set.trySpawnIsolated(NetError.Reset, async move () =>
         await streamTask(a, context, id, head, hasBody, b, o, c, rp, rs, limits, kit));
     let task = started ?? {
         engineOk(engine.resetStream(id, ErrorCodes.refusedStream()))?;
         return Ok();
     };
+    // The kit is the connection's allocation, moved into the stream's task: counted if it crashes (CeeSafe ADR 0290,
+    // Web ADR 0025).
+    Isolation.given(task, given);
     let link = Link {
         task: task,
         headSent: false,
