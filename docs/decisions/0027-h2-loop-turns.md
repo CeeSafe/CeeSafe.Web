@@ -3,7 +3,7 @@
 **Status:** accepted 2026-12-01 (the owner: "I accept the ADR as written"): every question of §5 as
 recommended. Raised by httpserver's benchmark against Rust's servers and ASP.NET Core
 (httpserver's `docs/rust-aspnet-benchmark.md`), where Hyper, Axum and Actix Web answer 1.38 to 1.46 times as many h2c
-requests as httpserver.
+requests as httpserver. Implemented (§6): §2.1 and §2.2; §2.3 tried and not kept.
 **Scope:** `web_http2`'s serving loop (`serve.cee`: `run`, `wake`, `quietWake`, `crashOrTimer`, `handle`, `Link`) and
 its stream port (`StreamPort`, `Outgoing`), and `web_http`'s `Exchange.finish` on a multiplexed stream. No public API
 change.
@@ -106,3 +106,60 @@ kept only if it measures as a gain.
 1. §2.1 and §2.2 together, measured one after the other? Recommended: yes.
 2. §2.3 (the response in `Done`)? Recommended: tried after §2.2, kept only if it gains.
 3. Ask CeeSafe for a wait on several channels (§3 A)? Recommended: after this is measured, with its numbers.
+
+## 6. Implementation and measurements (2026-12-01)
+
+Implemented as §2.1 and §2.2 decided (`web_http2`'s `serve.cee`, `web_http`'s `exchange.cee` and `stream.cee`), on
+Web ADR 0026's branch.
+
+- **§2.1:** `forwardCrashes`, spawned in the connection's set beside `Isolation.watch`, posts `Outgoing.Crashed`;
+  `handle` treats it in the order the channel gives. `wake` races the read against `message` under `Async.timeout`
+  (`NetError.TimedOut` as its value; a late `Ok` is kept, so a message or bytes taken as the time ran out are not
+  lost), into a vector the loop keeps. `quietWake`, `crashOrTimer` and `keep` are gone.
+- **§2.2:** `StreamSink.respond(fields, body, end)`, whose default is `sendHead` then `sendDataOwned`, so HTTP/3 and an
+  isolated HTTP/1.1 request's relay (and Web ADR 0022's one message there) are as before; HTTP/2's port posts
+  `Outgoing.Respond`. `Exchange` builds the head's fields apart from sending them (`streamFields`) and uses `respond`
+  in `finish` (a response never sent, its body whole in the buffer or gathered, no trailers) and in `send` and
+  `sendOwned` when they end the stream (Web ADR 0024 §7). The connection sends HEADERS, then the body as one owned
+  payload if the windows take it whole, else frames up to the windows; the rest waits on the `Link`
+  (`held`, `heldAt`, `heldEnd`) and goes as `WindowOpened` events come (`pushAllHeld`); `Done` leaves the link until
+  its body is out (`finished`); a reset or a crash drops it with the link.
+- **§2.3 was tried and not kept.** The port held its `Respond` and the stream's task posted it just before `Done`, so
+  both came in one turn: on one CPU `/small` 38 695 to 38 909 a second against 40 159 to 40 654 without it, `/json`
+  36 525 to 36 799 against 38 231 to 38 267, `/4k` within the runs' spread; holding the response until the task ends
+  costs more than the turn it saves. Only on the experiment's copy; the branch does not have it.
+
+Tests: `web_http2` 65 (from 63, Web ADR 0026 included): a whole response over a window of 1 000 bytes opened by
+WINDOW_UPDATEs (1 MiB by `send`, 16 383 bytes from the buffer) arrives whole, in order and ended; a held response is
+dropped on reset (no more than the window sent) and the next stream answered. Every other test of `web_http2`,
+among them the streams that trap before and after their head (Web ADR 0017 §2.6), and of `web_http`, `web_http1`,
+`web_http3`, `web_proxy`, `web_client`, `web_sse`, `web_static`, `web_server` and `web_ws` passes unchanged.
+
+Counted with uprobes on httpserver's bench, h2c `/small`, a request: messages from the stream's task 1 (`Respond`;
+`Done` besides), from 3 and the credit back; waits (`message`) 2.8, from 6 turns of three races; async frames
+started 12, from 20; task resumes 23.5, from 37.
+
+Measured on the Xeon (httpserver's bench, ceesafec 0.95.41, the builds alternated, two runs each), responses a
+second. One CPU, 16 connections, h2c:
+
+| | Before (Web ADR 0026) | §2.1 | §2.1 and §2.2 | Hyper |
+|---|---:|---:|---:|---:|
+| `/small` | 30 713, 31 087 | 31 943, 32 061 | **40 620, 40 680** | 64 117, 66 621 |
+| `/4k` | 28 989, 29 219 | 29 744, 30 000 | **37 238, 37 439** | 60 417, 62 131 |
+| `/json` | 29 734, 29 909 | 30 613, 30 662 | **38 296, 38 324** | |
+
+Four workers, h2c, CeeSafe.Web 61209ba against this branch (Web ADRs 0026 and 0027):
+
+| Route | 16 connections, before | after | 128 connections, before | after |
+|---|---:|---:|---:|---:|
+| `/small` | 68 974, 73 828 | **93 410, 93 491** | 75 492, 75 649 | **97 146, 97 640** |
+| `/4k` | 66 386, 70 993 | **87 993, 88 384** | 65 696, 68 221 | **86 786, 88 276** |
+| `/64k` | 42 706, 44 209 | 48 080, 49 874 | 33 910, 35 682 | 39 675, 40 777 |
+| `/stream` | 2 609, 2 626 | 3 246, 3 303 | 2 115, 2 124 | 2 478, 2 548 |
+| `/json` | 62 006, 69 049 | 77 513, 78 688 | 71 087, 72 340 | **91 981, 92 064** |
+| `/echo` | 63 494, 66 434 | 80 614, 81 241 | 65 534, 66 056 | 82 537, 82 753 |
+
+In httpserver's benchmark against Rust's servers, Hyper, Axum and Actix Web answered 103 000 to 137 000 small h2c
+responses a second at 16 and 128 connections: the gap is narrower, not closed. What is left per request is the
+stream's task itself (its spawn, isolation and resumes) and the turns that remain; §3 A (a CeeSafe wait on several
+channels) and §3 B (a reader task) are the next steps, to be weighed with a profile taken after this.

@@ -1664,6 +1664,18 @@ public interface StreamSink {
     async fn sendData(borrow mut this, bytes: Slice<u8>, endStream: bool) -> Result<void, HandlerError>;
     async fn sendDataOwned(borrow mut this, bytes: Vector<u8>, endStream: bool) -> Result<void, HandlerError> =>
         await this.sendData(bytes.view(), endStream);
+    async fn respond(
+        borrow mut this,
+        fields: HeaderBlock,
+        body: Vector<u8>,
+        endStream: bool,
+    ) -> Result<void, HandlerError> {
+        if (body.length == 0) {
+            return await this.sendHead(fields, endStream);
+        }
+        await this.sendHead(fields, false)?;
+        return await this.sendDataOwned(body, endStream);
+    }
     async fn sendFile(borrow mut this, file: File, offset: u64, length: u64) -> Result<void, HandlerError> {
         var f = file;
         var piece = match (Transports.fileBuffer(length)) {
