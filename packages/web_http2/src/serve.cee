@@ -23,8 +23,14 @@ enum Outgoing {
     /// Push a GET for this path.
     Push(u32, Vector<u8>),
     Reset(u32, u32),
+    /// A whole response, its head and its body, ending the stream if the flag says so (Web ADR 0027 §2.2): sent as the
+    /// windows allow, the rest held on the stream's link, with no credit asked for.
+    Respond(u32, HeaderBlock, Vector<u8>, bool),
     /// The stream's task is done: its kit back, for the next stream.
     Done(u32, StreamKit),
+    /// A stream's task trapped and ended alone (CeeSafe ADR 0175), forwarded from the crashes' channel so it comes
+    /// after what the stream posted before it trapped (Web ADR 0027 §2.1, Web ADR 0017 §2.6).
+    Crashed(TaskCrash),
 }
 
 /// A stream task's buffers: the request's fields and the exchange's buffers and head. A connection keeps a few
@@ -103,6 +109,13 @@ struct Link {
     trailers: Vector<HeaderBlock>;
     want: u32;
     outstanding: i64;
+    /// A whole response's body the windows have not let out yet (Web ADR 0027 §2.2), from `heldAt`; `heldEnd` if it
+    /// ends the stream. Sent as WINDOW_UPDATEs open the windows; a reset drops it (RFC 9113 §5.4.2).
+    held: Vector<u8>;
+    heldAt: usize;
+    heldEnd: bool;
+    /// The stream's task has ended (`Done`) while a body was held: the link goes once the body is out.
+    finished: bool;
     scheme: Vector<u8>;
     authority: Vector<u8>;
 }
@@ -120,9 +133,8 @@ struct StreamContext {
 /// What woke the connection task.
 enum Wake {
     Read(usize),
+    /// A stream's message, a crash among them (`Outgoing.Crashed`).
     Message(Outgoing),
-    /// A stream's task trapped and ended alone (CeeSafe ADR 0175).
-    Crash(TaskCrash),
     Timer,
 }
 
@@ -165,7 +177,14 @@ public async fn serveH2(
         if (!Isolation.watch(set, crashes)) {
             return Err(NetError.OutOfMemory);
         }
-        return await run(set, conn, connection, app, limits, mut engine, mut input, outgoing, crashes, mut links);
+        // Crashes come to the loop among the messages, so a turn waits on one channel (Web ADR 0027 §2.1). The
+        // forwarder lives as long as the set, which cancels it with the streams when the loop ends.
+        let from = crashes.clone();
+        let to = outgoing.clone();
+        if (!set.trySpawn(async move () => await forwardCrashes(from, to))) {
+            return Err(NetError.OutOfMemory);
+        }
+        return await run(set, conn, connection, app, limits, mut engine, mut input, outgoing, mut links);
     });
     match (r) {
         Ok() => { return Ok(); }
@@ -185,10 +204,10 @@ async fn run(
     engine: borrow mut H2Connection,
     input: borrow mut OwnedBuffer,
     outgoing: borrow Channel<Outgoing>,
-    crashes: borrow Channel<TaskCrash>,
     links: borrow mut IdMap<Link>,
 ) -> Result<void, NetError> {
     var head = HeaderBlock.create();
+    var woke = Vector<Wake>.create(); // what a turn's wait took, kept across turns (Web ADR 0027 §2.1)
     var data = Vector<u8>.create();
     var kits = Vector<StreamKit>.create();
     var total: i64 = 0; // credit granted and not yet used, across streams
@@ -265,23 +284,20 @@ async fn run(
                 }
                 H2Event.Reset(id, _) => { endLink(links, id, mut total); }
                 H2Event.StreamError(id, _) => { endLink(links, id, mut total); }
-                H2Event.WindowOpened(id) => { grantAll(engine, links, id, mut total); }
+                H2Event.WindowOpened(id) => {
+                    grantAll(engine, links, id, mut total);
+                    pushAllHeld(engine, links, id, mut total)?;
+                }
                 H2Event.GoAway(_, _) => { leaving = true; }
             }
         }
-        // What the streams queued, as long as there is any; then the streams whose tasks trapped since the last turn,
-        // after what they posted before (Web ADR 0017 §2.6: a head among it means the crash can only reset).
+        // What the streams queued, as long as there is any. A stream's crash is among it, after what it posted before
+        // it trapped (Web ADR 0017 §2.6: a head among it means the crash can only reset).
         loop {
             match (outgoing.tryRecv()) {
                 Some(m) => {
                     await handle(set, connection, app, limits, engine, links, outgoing, mut kits, m, mut total)?;
                 }
-                null => { break; }
-            }
-        }
-        loop {
-            match (crashes.tryRecv()) {
-                Some(c) => { crashed(connection, engine, links, c, mut total)?; }
                 null => { break; }
             }
         }
@@ -321,15 +337,7 @@ async fn run(
         let cap: u64 = if (awaited) 10 else 1000;
         // Everything that arrived: a race's children may each have finished, and none of what they took may be lost (a
         // read the kernel completed as it was cancelled, io_uring, CeeSafe ADR 0035 §3.4: its bytes are in `input`).
-        var woke = await wake(
-            conn,
-            input,
-            outgoing,
-            crashes,
-            if (waitMs > cap) cap else waitMs,
-            !peerDone && !awaited,
-        )?;
-        var trapped = Vector<TaskCrash>.create();
+        await wake(conn, input, outgoing, if (waitMs > cap) cap else waitMs, !peerDone && !awaited, mut woke)?;
         while (woke.length > 0) {
             let w = VectorEditing.remove(mut woke, 0);
             match (w) {
@@ -344,26 +352,11 @@ async fn run(
                 Wake.Message(m) => {
                     await handle(set, connection, app, limits, engine, links, outgoing, mut kits, m, mut total)?;
                 }
-                Wake.Crash(c) => { alloc(trapped.push(c))?; } // after every message, below
                 Wake.Timer => {
                     if (peerDone && links.length() > 0) {
                         engineOk(engine.ping([0u8; 8]))?;
                     }
                 }
-            }
-        }
-        if (trapped.length > 0) {
-            // What the trapped streams posted before they trapped comes first.
-            loop {
-                match (outgoing.tryRecv()) {
-                    Some(m) => {
-                        await handle(set, connection, app, limits, engine, links, outgoing, mut kits, m, mut total)?;
-                    }
-                    null => { break; }
-                }
-            }
-            for (c in trapped.view()) {
-                crashed(connection, engine, links, c, mut total)?;
             }
         }
     }
@@ -444,6 +437,10 @@ fn startStream(
         trailers: Vector<HeaderBlock>.create(),
         want: 0,
         outstanding: 0,
+        held: Vector<u8>.create(),
+        heldAt: 0,
+        heldEnd: false,
+        finished: false,
         scheme: scheme,
         authority: authority,
     };
@@ -555,9 +552,42 @@ async fn handle(
             engineOk(engine.resetStream(id, code))?;
             endLink(links, id, total);
         }
+        Outgoing.Crashed(c) => { crashed(connection, engine, links, c, total)?; }
+        Outgoing.Respond(id, fields, body, end) => {
+            let open = match (links.getMut(id)) {
+                Some(link) => {
+                    link.headSent = true;
+                    true
+                }
+                null => false,
+            };
+            if (!open || body.length == 0) {
+                engineOk(engine.sendHeaders(id, fields, end))?; // a stream already reset: the engine drops it
+                return Ok();
+            }
+            engineOk(engine.sendHeaders(id, fields, false))?;
+            match (links.getMut(id)) {
+                Some(link) => {
+                    link.held = body;
+                    link.heldAt = 0;
+                    link.heldEnd = end;
+                    let out = pushHeld(engine, link, id, total)?;
+                }
+                null => {}
+            }
+        }
         Outgoing.Done(id, kit) => {
             if (kits.length < KITS_KEPT) {
                 let kept = kits.push(kit); // out of memory: the kit goes, as one not kept would
+            }
+            match (links.getMut(id)) {
+                Some(link) => {
+                    if (link.heldAt < link.held.length) {
+                        link.finished = true; // its body goes as the windows open, then the link (Web ADR 0027 §2.2)
+                        return Ok();
+                    }
+                }
+                null => {}
             }
             if (engine.remoteOpen(id)) {
                 // The response is complete; the client need not send the rest of its request (RFC 9113 §8.1).
@@ -565,6 +595,79 @@ async fn handle(
             }
             endLink(links, id, total);
         }
+    }
+    return Ok();
+}
+
+/// Sends what stream `id`'s held response the windows allow (Web ADR 0027 §2.2): the stream's window, and the
+/// connection's less what other streams were granted and have not sent. A body the windows take whole goes as one
+/// payload (`sendDataOwned`, not copied when large); the rest in frames, copied. True once all of it is out.
+fn pushHeld(engine: borrow mut H2Connection, link: borrow mut Link, id: u32, total: i64) -> Result<bool, NetError> {
+    let length = link.held.length;
+    if (link.heldAt >= length) {
+        return Ok(true);
+    }
+    var room = engine.streamSendWindow(id) - link.outstanding;
+    let connectionRoom = engine.connectionSendWindow() - total;
+    if (connectionRoom < room) {
+        room = connectionRoom;
+    }
+    if (link.heldAt == 0 && truncate<i64>(length) <= room) {
+        let whole = replace(mut link.held, Vector<u8>.create());
+        link.heldAt = 0;
+        engineOk(engine.sendDataOwned(id, whole, link.heldEnd))?;
+        return Ok(true);
+    }
+    let frame = engine.peerSettings().maxFrameSize as i64;
+    while (link.heldAt < length && room > 0) {
+        var n = truncate<i64>(length - link.heldAt);
+        if (room < n) {
+            n = room;
+        }
+        if (frame < n) {
+            n = frame;
+        }
+        let to = link.heldAt + truncate<usize>(n);
+        engineOk(engine.sendData(id, link.held.view()[link.heldAt..to], link.heldEnd && to == length))?;
+        link.heldAt = to;
+        room -= n;
+    }
+    if (link.heldAt < length) {
+        return Ok(false);
+    }
+    link.held.clear();
+    link.heldAt = 0;
+    return Ok(true);
+}
+
+/// `pushHeld` for stream `id`, or for every stream when 0 (the connection's window opened); a stream whose task has
+/// ended and whose body is now out is done with.
+fn pushAllHeld(
+    engine: borrow mut H2Connection,
+    links: borrow mut IdMap<Link>,
+    id: u32,
+    total: borrow mut i64,
+) -> Result<void, NetError> {
+    var ended = Vector<u32>.create();
+    for (i in 0..links.length()) {
+        let k: u32 = links.keyAt(i);
+        if (id != 0 && k != id) {
+            continue;
+        }
+        match (links.getMut(k)) {
+            Some(link) => {
+                if (link.held.length > 0 && pushHeld(engine, link, k, total)? && link.finished) {
+                    alloc(ended.push(k))?;
+                }
+            }
+            null => {}
+        }
+    }
+    for (k in ended.view()) {
+        if (engine.remoteOpen(k)) {
+            engineOk(engine.resetStream(k, ErrorCodes.noError()))?;
+        }
+        endLink(links, k, total);
     }
     return Ok();
 }
@@ -751,105 +854,70 @@ fn crashed(
     return Ok();
 }
 
-/// One wait: bytes from the client (when `reading`), a stream's message, a stream's crash, or `waitMs` passing.
-/// Everything that arrived, in order: a race's children may both have finished.
+/// One wait (Web ADR 0027 §2.1): when `reading`, the socket's read raced against the streams' next message, else the
+/// message alone, under a timeout of `waitMs` for the loop's timer. What it took goes into `woke`: a race's children
+/// may each have finished, and `Async.timeout` keeps a late `Ok`, so nothing taken is lost (a read the kernel completed
+/// as it was cancelled, io_uring, CeeSafe ADR 0035 §3.4: its bytes are in `input`). `Timer` when nothing came.
 async fn wake(
     conn: borrow mut dyn Transport,
     input: borrow mut OwnedBuffer,
     outgoing: borrow Channel<Outgoing>,
-    crashes: borrow Channel<TaskCrash>,
     waitMs: u64,
     reading: bool,
-) -> Result<Vector<Wake>, NetError> {
+    woke: borrow mut Vector<Wake>,
+) -> Result<void, NetError> {
     if (!reading) {
-        return await quietWake(outgoing, crashes, waitMs);
-    }
-    let r: Result<Raced<Vector<Wake>>, NetError> = await Async.race(
-        async () => {
-            let n = await conn.read(input.spare())?;
-            var read = Vector<Wake>.create();
-            alloc(read.push(Wake.Read(n)))?;
-            return Ok(read);
-        },
-        async () => await quietWake(outgoing, crashes, waitMs),
-    );
-    let raced = r?;
-    var all = raced.value;
-    match (raced.other) {
-        Some(more) => {
-            var rest = more;
-            while (rest.length > 0) {
-                alloc(all.push(VectorEditing.remove(mut rest, 0)))?;
-            }
+        match (await Async.timeout(waitMs, NetError.TimedOut, async () => await message(outgoing))) {
+            Ok(w) => { return alloc(woke.push(w)); }
+            Err(NetError.TimedOut) => { return alloc(woke.push(Wake.Timer)); }
+            Err(e) => { return Err(e); }
         }
-        null => {}
     }
-    return Ok(all);
-}
-
-/// One wait without reading: a stream's message, a stream's crash, or `waitMs` passing. Whatever was taken is kept;
-/// a timer's wake beside something else is dropped.
-async fn quietWake(
-    outgoing: borrow Channel<Outgoing>,
-    crashes: borrow Channel<TaskCrash>,
-    waitMs: u64,
-) -> Result<Vector<Wake>, NetError> {
-    let raced: Result<Raced<Wake>, NetError> = await Async.race(
-        async () => {
-            match (await outgoing.recvAsync()) {
-                Ok(Some(m)) => { return Ok(Wake.Message(m)); }
-                Ok(null) => { return Err(NetError.Closed); }
-                Err(e) => { return Err(NetErrors.fromAsync(e)); }
+    let r: Result<Raced<Wake>, NetError> = await Async.timeout(waitMs, NetError.TimedOut, async () =>
+        await Async.race(
+            async () => {
+                let n = await conn.read(input.spare())?;
+                return Ok(Wake.Read(n));
+            },
+            async () => await message(outgoing),
+        ));
+    match (r) {
+        Ok(raced) => {
+            alloc(woke.push(raced.value))?;
+            match (raced.other) {
+                Some(w) => { alloc(woke.push(w))?; }
+                null => {}
             }
-        },
-        async () => await crashOrTimer(crashes, waitMs),
-    );
-    let won = raced?;
-    var all = Vector<Wake>.create();
-    keep(mut all, won.value)?;
-    match (won.other) {
-        Some(w) => { keep(mut all, w)?; }
-        null => {}
-    }
-    if (all.length == 0) {
-        alloc(all.push(Wake.Timer))?;
-    }
-    return Ok(all);
-}
-
-/// `all` with `w`, unless `w` is the timer's, which only says that nothing came.
-fn keep(all: borrow mut Vector<Wake>, w: Wake) -> Result<void, NetError> {
-    match (w) {
-        Wake.Timer => { return Ok(); }
-        other => { return alloc(all.push(other)); }
+            return Ok();
+        }
+        Err(NetError.TimedOut) => { return alloc(woke.push(Wake.Timer)); }
+        Err(e) => { return Err(e); }
     }
 }
 
-/// A stream's crash, or `waitMs` passing; a crash taken as the timer won is kept.
-async fn crashOrTimer(crashes: borrow Channel<TaskCrash>, waitMs: u64) -> Result<Wake, NetError> {
-    let raced: Result<Raced<Wake>, NetError> = await Async.race(
-        async () => {
-            match (await crashes.recvAsync()) {
-                Ok(Some(c)) => { return Ok(Wake.Crash(c)); }
-                Ok(null) => { return Err(NetError.Closed); }
-                Err(e) => { return Err(NetErrors.fromAsync(e)); }
-            }
-        },
-        async () => {
-            match (await Timer.sleep(waitMs)) {
-                Ok() => { return Ok(Wake.Timer); }
-                Err(e) => { return Err(NetErrors.fromAsync(e)); }
-            }
-        },
-    );
-    let won = raced?;
-    if (won.winner == 0) {
-        return Ok(won.value);
+/// The streams' next message.
+async fn message(outgoing: borrow Channel<Outgoing>) -> Result<Wake, NetError> {
+    match (await outgoing.recvAsync()) {
+        Ok(Some(m)) => { return Ok(Wake.Message(m)); }
+        Ok(null) => { return Err(NetError.Closed); }
+        Err(e) => { return Err(NetErrors.fromAsync(e)); }
     }
-    return match (won.other) {
-        Some(c) => Ok(c),
-        null => Ok(won.value),
-    };
+}
+
+/// Forwards each stream's crash from the crashes' channel, where `Isolation.watch` delivers it, to the messages'
+/// channel (Web ADR 0027 §2.1). Ends when either channel closes, or when the connection's set cancels it.
+async fn forwardCrashes(from: Channel<TaskCrash>, to: Channel<Outgoing>) -> Result<void, NetError> {
+    loop {
+        let c = match (await from.recvAsync()) {
+            Ok(Some(c)) => c,
+            Ok(null) => { return Ok(); },
+            Err(e) => { return Err(NetErrors.fromAsync(e)); },
+        };
+        match (await to.sendAsync(Outgoing.Crashed(c))) {
+            Ok() => {}
+            Err(_) => { return Err(NetError.Closed); } // the loop has gone
+        }
+    }
 }
 
 // ---- The stream's task ----
@@ -899,6 +967,16 @@ impl StreamSink for StreamPort {
 
     async fn sendHead(borrow mut this, fields: HeaderBlock, endStream: bool) -> Result<void, HandlerError> =>
         await post(this.outgoing, Outgoing.Head(this.id, fields, endStream));
+
+    /// A whole response in one message (Web ADR 0027 §2.2): the connection sends what the windows allow and holds the
+    /// rest, so no credit is asked for.
+    async fn respond(
+        borrow mut this,
+        fields: HeaderBlock,
+        body: Vector<u8>,
+        endStream: bool,
+    ) -> Result<void, HandlerError> =>
+        await post(this.outgoing, Outgoing.Respond(this.id, fields, body, endStream));
 
     async fn sendData(borrow mut this, bytes: Slice<u8>, endStream: bool) -> Result<void, HandlerError> {
         if (bytes.length == 0) {

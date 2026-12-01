@@ -762,10 +762,13 @@ public struct Exchange<region r> {
         this.setStatus(status);
         this.setContentLength(body.length as u64);
         if (this.endsWithBody(body.length)) {
-            await this.streamHead(this.response.contentLength(), false, true)?;
-            this.written += body.length as u64;
             this.done = true;
-            return await this.stream.sendData(body, true);
+            var whole = Vector<u8>.create();
+            match (whole.extend(body)) {
+                Ok() => {}
+                Err(_) => { return Err(HandlerError.Internal); }
+            }
+            return await this.streamRespond(this.response.contentLength(), whole);
         }
         return await this.write(body);
     }
@@ -784,10 +787,8 @@ public struct Exchange<region r> {
         this.setStatus(status);
         this.setContentLength(body.length as u64);
         if (this.endsWithBody(body.length)) {
-            await this.streamHead(this.response.contentLength(), false, true)?;
-            this.written += body.length as u64;
             this.done = true;
-            return await this.stream.sendDataOwned(body, true);
+            return await this.streamRespond(this.response.contentLength(), body);
         }
         if (!this.multiplexed || this.relayed || this.done || !this.pending.isEmpty() || this.gathered.length > 0 ||
             body.length < this.pending.capacity()) {
@@ -1021,7 +1022,9 @@ public struct Exchange<region r> {
     /// (§8.2.1), `content-length` when `length` is known and the status allows content, and `date` unless the handler set
     /// one. The application's
     /// hook runs first when `hooks`.
-    async fn streamHead(borrow mut this, length: u64?, end: bool, hooks: bool) -> Result<void, HandlerError> {
+    /// Over a stream, the response's head as fields (`:status` first, its declared or given `length`, `date`), the
+    /// hook run first if `hooks`; the head counts as sent.
+    async fn streamFields(borrow mut this, length: u64?, hooks: bool) -> Result<HeaderBlock, HandlerError> {
         if (hooks) {
             await this.app.beforeHead(this.request, this.response)?;
         }
@@ -1083,7 +1086,7 @@ public struct Exchange<region r> {
                 grown(fields.push("connection".bytes(), "close".bytes(), false))?;
             }
             this.sent = true;
-            return await this.stream.sendHead(fields, end);
+            return Ok(fields);
         }
         // One `Date` (RFC 9110 §6.6.1): the handler's when it set one (a proxy relays its origin's), else ours.
         if (!this.response.has("date")) {
@@ -1094,7 +1097,21 @@ public struct Exchange<region r> {
             }
         }
         this.sent = true;
+        return Ok(fields);
+    }
+
+    /// Over a stream, sends the head, ending the response if `end`.
+    async fn streamHead(borrow mut this, length: u64?, end: bool, hooks: bool) -> Result<void, HandlerError> {
+        let fields = await this.streamFields(length, hooks)?;
         return await this.stream.sendHead(fields, end);
+    }
+
+    /// Over a stream, a whole response, its head and `body`, ended (Web ADR 0027 §2.2): one message to an HTTP/2
+    /// stream's connection, so no credit is asked for it.
+    async fn streamRespond(borrow mut this, length: u64?, body: Vector<u8>) -> Result<void, HandlerError> {
+        let fields = await this.streamFields(length, true)?;
+        this.written += body.length as u64;
+        return await this.stream.respond(fields, body, true);
     }
 
     /// Over a stream, with `pending` empty: the head if it was not sent, then `body` as DATA, not copied into `pending`
@@ -1325,6 +1342,19 @@ public struct Exchange<region r> {
             if (bodyless || (this.pending.length() == 0 && this.gathered.length == 0 && !trailing)) {
                 this.pending.clear();
                 return await this.streamHead(Some(length), true, true);
+            }
+            if (!trailing) {
+                // The whole response, held: one message (Web ADR 0027 §2.2). `pending` is empty while anything is
+                // gathered (Web ADR 0026).
+                var whole = replace(mut this.gathered, Vector<u8>.create());
+                if (whole.length == 0) {
+                    match (whole.extend(this.pending.readable())) {
+                        Ok() => {}
+                        Err(_) => { return Err(HandlerError.Internal); }
+                    }
+                    this.pending.clear();
+                }
+                return await this.streamRespond(Some(length), whole);
             }
             await this.streamHead(if (trailing) this.response.contentLength() else Some(length), false, true)?;
             await this.streamPending(!trailing)?;
