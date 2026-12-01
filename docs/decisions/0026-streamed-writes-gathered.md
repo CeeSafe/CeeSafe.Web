@@ -126,6 +126,14 @@ differences.
   the body is known to have ended: `ClientResponse.ended()` (new, public) says so, at once for a declared length.
 - **Over a stream, a gather vector filled exactly waits for the next write**, so the response's last payload carries
   END_STREAM (Web ADR 0024 §7) rather than an empty DATA frame after it; over HTTP/1.1 it is sent when full.
+- **`send` does not gather.** A whole response in one call has nothing to gather with, so over HTTP/1.1, with
+  nothing written before, its body goes out at once and uncopied (`writeWhole`), as Web ADR 0013 had it; over a
+  stream it is Web ADR 0027 §2.2's one message. Found by measuring: when `send` gathered, HTTP/1.1 `/64k` (a 64 KiB
+  `send`) fell from 68 239 to 74 529 responses a second to 35 237 to 54 368 with four workers, the vector's 256 KiB
+  being allocated (and, past `malloc`'s mapping threshold, mapped and zeroed) for every response.
+- **The vector takes its full size only at a second write**, when a response streams; a single large `write` costs an
+  allocation of its own size. Side by side in one session, h2c and HTTP/1.1 `/stream` measured the same with the
+  size taken at the first write and at the second (h2c at 16 connections 2 620 to 3 043 and 2 788 to 2 944).
 - **Where it hooks in:** `sendPending` and `streamPending` send what is gathered first, so `flush`, `finish`,
   `sendFile` and a full buffer keep the body's order without each being changed; a response never sent counts what
   is gathered in the length `finish` declares.
@@ -150,6 +158,10 @@ alternated, two runs each, responses a second:
 | Four workers, HTTP/1.1 `/stream`, 16 connections | 2 717, 3 044 | **4 705, 5 723** | |
 | Four workers, HTTP/1.1 `/stream`, 128 connections | 3 000, 3 006 | **4 733, 4 927** | |
 | Four workers, h2c `/stream`, 16 and 128 connections | 2 609, 2 609; 2 118, 2 162 | 2 644, 2 767; 2 298, 2 422 | |
+
+After `send` stopped gathering, four workers, HTTP/1.1: `/64k` 66 603 to 74 608 a second (CeeSafe.Web 61209ba 68 234
+to 73 455), `/small`, `/4k` and `/json` within the runs' spread of 61209ba's; `/stream` 4 630 to 6 343 at 16
+connections and 4 829 to 5 008 at 128.
 
 `sendmsg` a response, HTTP/1.1 `/stream` (`strace -c`): **4**, from 64. In httpserver's benchmark against Rust's
 servers, those served HTTP/1.1 `/stream` at 5 394 to 7 412 a second with four CPUs. The h2c gain is smaller: a

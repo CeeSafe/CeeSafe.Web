@@ -770,6 +770,17 @@ public struct Exchange<region r> {
             }
             return await this.streamRespond(this.response.contentLength(), whole);
         }
+        return await this.writeWhole(body);
+    }
+
+    /// `send`'s body when it does not end a stream: over HTTP/1.1, with nothing written before, a body at least as large
+    /// as the buffer goes out at once and uncopied (Web ADR 0013): the whole response, so there is nothing to gather
+    /// it with (Web ADR 0026). Otherwise as `write`.
+    async fn writeWhole(borrow mut this, body: Slice<u8>) -> Result<void, HandlerError> {
+        if (!this.multiplexed && !this.done && this.pending.isEmpty() && this.gathered.length == 0 &&
+            body.length >= this.pending.capacity()) {
+            return await this.sendDirect(body, body[0..0]);
+        }
         return await this.write(body);
     }
 
@@ -792,7 +803,7 @@ public struct Exchange<region r> {
         }
         if (!this.multiplexed || this.relayed || this.done || !this.pending.isEmpty() || this.gathered.length > 0 ||
             body.length < this.pending.capacity()) {
-            return await this.write(body.view());
+            return await this.writeWhole(body.view());
         }
         if (!this.sent) {
             await this.streamHead(this.response.contentLength(), false, true)?;
@@ -818,8 +829,10 @@ public struct Exchange<region r> {
     async fn gather(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError> {
         var at: usize = 0;
         while (at < bytes.length) {
-            if (this.gathered.length == 0) {
-                match (this.gathered.reserve(this.limits.gatherBytes)) {
+            if (this.gathered.length > 0) {
+                // A second write: the response streams, so the vector takes its full size, once (`reserve` grows only
+                // when it must). A single large write costs only its own size.
+                match (this.gathered.reserve(this.limits.gatherBytes - this.gathered.length)) {
                     Ok() => {}
                     Err(_) => { return Err(HandlerError.Internal); }
                 }
