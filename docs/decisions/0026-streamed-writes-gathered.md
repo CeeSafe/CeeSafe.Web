@@ -1,6 +1,7 @@
 # Web ADR 0026 — A streamed response's large writes are gathered before they are sent
 
-**Status:** proposed 2026-12-01. Raised by httpserver's benchmark against Rust's servers and ASP.NET Core
+**Status:** accepted 2026-12-01 (the owner: "I accept the ADR as written"): every question of §5 as
+recommended. Raised by httpserver's benchmark against Rust's servers and ASP.NET Core
 (httpserver's `docs/rust-aspnet-benchmark.md`), where Hyper, Axum and Actix Web answer `/stream` 1.8 to 2.4 times as
 often as httpserver over HTTP/1.1.
 **Scope:** `web_http`'s `Exchange` (`write`, `flush`, `finish`, the direct paths `sendDirect` and `streamDirect`),

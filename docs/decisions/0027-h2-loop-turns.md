@@ -1,6 +1,7 @@
 # Web ADR 0027 — A turn of the HTTP/2 serving loop is one wait, and a whole response one message
 
-**Status:** proposed 2026-12-01. Raised by httpserver's benchmark against Rust's servers and ASP.NET Core
+**Status:** accepted 2026-12-01 (the owner: "I accept the ADR as written"): every question of §5 as
+recommended. Raised by httpserver's benchmark against Rust's servers and ASP.NET Core
 (httpserver's `docs/rust-aspnet-benchmark.md`), where Hyper, Axum and Actix Web answer 1.38 to 1.46 times as many h2c
 requests as httpserver.
 **Scope:** `web_http2`'s serving loop (`serve.cee`: `run`, `wake`, `quietWake`, `crashOrTimer`, `handle`, `Link`) and
