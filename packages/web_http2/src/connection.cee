@@ -6,6 +6,16 @@ import web_http;
 // protocol owes (acknowledgements, WINDOW_UPDATE, RST_STREAM) and the ones the driver asks for go to an output buffer.
 // Sans-I/O: the driver reads and writes, and passes the time in for the guards.
 
+/// The smallest DATA payload `sendDataOwned` keeps as parts of the output rather than copying (Web ADR 0024 §2.2).
+const OWNED_PAYLOAD: usize = 16384;
+
+/// The piece `from..to` of payload `payload`: one DATA frame's payload, a part of the output.
+struct PayloadSpan {
+    payload: u32;
+    from: usize;
+    to: usize;
+}
+
 /// What the connection found in its input.
 public enum H2Event {
     /// No complete frame yet: read more.
@@ -111,6 +121,12 @@ public struct H2Connection {
     private encoder: HpackEncoder;
     private streams: IdMap<Stream>;
     private out: Vector<u8>;
+    /// DATA payloads kept as they came (`sendDataOwned`, Web ADR 0024 §2.2), framed in place: the output is
+    /// `out[0..cuts[0]]`, the piece `spans[0]` of a payload, `out[cuts[0]..cuts[1]]`, … and the rest of `out`, where
+    /// each cut is just after a DATA frame's header.
+    private payloads: Vector<Vector<u8>>;
+    private cuts: Vector<usize>;
+    private spans: Vector<PayloadSpan>;
     private scratch: Vector<u8>;
     private prefaceRead: bool;
     private settingsSeen: bool;
@@ -164,6 +180,9 @@ public struct H2Connection {
             encoder: encoder,
             streams: IdMap<Stream>.create(),
             out: Vector<u8>.create(),
+            payloads: Vector<Vector<u8>>.create(),
+            cuts: Vector<usize>.create(),
+            spans: Vector<PayloadSpan>.create(),
             scratch: Vector<u8>.create(),
             prefaceRead: isClient, // a client reads no preface but the server's SETTINGS (§3.4)
             settingsSeen: false,
@@ -239,12 +258,32 @@ public struct H2Connection {
         return Ok();
     }
 
-    /// The bytes to write to the peer.
+    /// The bytes to write to the peer, when `outputPartCount()` is 1; with payloads kept whole (`sendDataOwned`), the
+    /// output is its parts.
     public fn output(borrow this) -> Slice<u8> => this.out.view();
+
+    /// How many parts the output is (Web ADR 0024 §2.2): 1 (the output buffer) unless DATA payloads were kept whole,
+    /// then the buffer's pieces between them and the payloads, in order. Empty pieces may be among them.
+    public fn outputPartCount(borrow this) -> usize => 2 * this.spans.length + 1;
+
+    /// Part `i` of the output (0 to `outputPartCount() - 1`).
+    public fn outputPart(borrow this, i: usize) -> Slice<u8> {
+        let k = i / 2;
+        if (i % 2 == 1) {
+            let span = this.spans[k];
+            return this.payloads[span.payload as usize].view()[span.from..span.to];
+        }
+        let from = if (k == 0) 0usize else this.cuts[k - 1];
+        let to = if (k < this.cuts.length) this.cuts[k] else this.out.length;
+        return this.out.view()[from..to];
+    }
 
     /// The output was written.
     public fn outputWritten(borrow mut this) {
         this.out.clear();
+        this.payloads.clear();
+        this.cuts.clear();
+        this.spans.clear();
         this.owedAcks = 0;
     }
 
@@ -1085,25 +1124,82 @@ public struct H2Connection {
 
     /// Queues DATA on `id`: at most `sendAllowance(id)` bytes (any number, even none, with `endStream`).
     public fn sendData(borrow mut this, id: u32, bytes: Slice<u8>, endStream: bool) -> Result<void, u32> {
-        if (!this.streams.contains(id)) {
-            return Err(ErrorCodes.streamClosed()); // reset while the data was on its way: dropped (§5.4.2)
-        }
-        if (bytes.length > this.sendAllowance(id)) {
-            return Err(ErrorCodes.internalError()); // the driver waits for the window
-        }
-        match (this.streams.getMut(id)) {
-            Some(s) => { s.sendWindow -= truncate<i64>(bytes.length); }
-            null => { return Err(ErrorCodes.streamClosed()); }
-        }
-        this.connectionSend -= truncate<i64>(bytes.length);
-        if (failed(Frames.writeDataHeader(mut this.out, id, truncate<u32>(bytes.length), endStream))) {
-            return Err(ErrorCodes.internalError());
-        }
+        this.dataHeader(id, bytes.length, endStream)?;
         if (failed(this.out.extend(bytes))) {
             return Err(ErrorCodes.internalError());
         }
         if (endStream) {
             this.localEnded(id);
+        }
+        return Ok();
+    }
+
+    /// Queues DATA on `id`, taking `bytes` (Web ADR 0024 §2.2). A payload of `OWNED_PAYLOAD` bytes or more is kept as it
+    /// came and framed in place: up to `windowAllowance(id)` bytes (not one frame's worth, as `sendData`), cut into
+    /// frames of at most the peer's SETTINGS_MAX_FRAME_SIZE whose headers go to the output and whose payloads are
+    /// parts of it (`outputPart`), not copied. A smaller one is copied as `sendData` copies it, as one more system call
+    /// would cost more than the copy.
+    public fn sendDataOwned(borrow mut this, id: u32, bytes: Vector<u8>, endStream: bool) -> Result<void, u32> {
+        if (bytes.length < OWNED_PAYLOAD) {
+            return this.sendData(id, bytes.view(), endStream);
+        }
+        let total = bytes.length;
+        this.takeWindows(id, total, this.windowAllowance(id))?;
+        let index = truncate<u32>(this.payloads.length);
+        if (failed(this.payloads.push(bytes))) {
+            return Err(ErrorCodes.internalError());
+        }
+        let frame = this.peer.maxFrameSize as usize;
+        var at: usize = 0;
+        while (at < total) {
+            let n = if (total - at < frame) total - at else frame;
+            let last = at + n == total;
+            if (failed(Frames.writeDataHeader(mut this.out, id, truncate<u32>(n), endStream && last))) {
+                return Err(ErrorCodes.internalError());
+            }
+            if (failed(this.cuts.push(this.out.length)) ||
+                failed(this.spans.push(PayloadSpan { payload: index, from: at, to: at + n }))) {
+                return Err(ErrorCodes.internalError());
+            }
+            at += n;
+        }
+        if (endStream) {
+            this.localEnded(id);
+        }
+        return Ok();
+    }
+
+    /// What may be sent on `id` now: its window and the connection's, not capped by the frame size (Web ADR 0024).
+    public fn windowAllowance(borrow this, id: u32) -> usize {
+        let streamWindow = match (this.streams.get(id)) {
+            Some(s) => s.sendWindow,
+            null => 0i64,
+        };
+        let n = if (streamWindow < this.connectionSend) streamWindow else this.connectionSend;
+        return if (n > 0) truncate<usize>(n) else 0;
+    }
+
+    /// Takes `length` bytes of `id`'s window and the connection's, if `allowed` covers them: `sendData`'s checks.
+    fn takeWindows(borrow mut this, id: u32, length: usize, allowed: usize) -> Result<void, u32> {
+        if (!this.streams.contains(id)) {
+            return Err(ErrorCodes.streamClosed()); // reset while the data was on its way: dropped (§5.4.2)
+        }
+        if (length > allowed) {
+            return Err(ErrorCodes.internalError()); // the driver waits for the window
+        }
+        match (this.streams.getMut(id)) {
+            Some(s) => { s.sendWindow -= truncate<i64>(length); }
+            null => { return Err(ErrorCodes.streamClosed()); }
+        }
+        this.connectionSend -= truncate<i64>(length);
+        return Ok();
+    }
+
+    /// A DATA frame's header for `length` bytes on `id`, at most one frame's worth, the windows taken.
+    fn dataHeader(borrow mut this, id: u32, length: usize, endStream: bool) -> Result<void, u32> {
+        this.takeWindows(id, length, this.sendAllowance(id))?;
+        if (failed(Frames.writeDataHeader(mut this.out, id, truncate<u32>(length), endStream))) {
+            return Err(ErrorCodes.internalError());
         }
         return Ok();
     }

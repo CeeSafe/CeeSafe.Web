@@ -29,6 +29,7 @@ accepted ADR is changed only by an amendment, recorded in it.
 | [0021](0021-drain-keeps-what-came.md) | A drain keeps the request, or the connection, that came in its turn | Accepted 2026-11-21 (implemented) | after v0.5 |
 | [0022](0022-isolated-response-held.md) | An isolated request's small response goes back with its kit, in one message | Accepted 2026-11-21 (implemented) | after v0.5 |
 | [0023](0023-tls-split.md) | A TLS connection read and written at once: `TlsTransport.split` | Accepted 2026-11-30 (implemented) | after v0.5 |
+| [0024](0024-h2-body-without-copies.md) | An HTTP/2 response body goes out with one copy, not three | Accepted 2026-12-01 | after v0.5 |
 
 The language facts the ADRs rely on are checked by the programs in `tests/probes/` (results in its README).
 

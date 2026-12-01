@@ -471,7 +471,7 @@ async fn handle(
         }
         Outgoing.Data(id, bytes, end) => {
             let n = truncate<i64>(bytes.length);
-            engineOk(engine.sendData(id, bytes.view(), end))?;
+            engineOk(engine.sendDataOwned(id, bytes, end))?; // a large payload is written as it came (Web ADR 0024)
             match (links.getMut(id)) {
                 Some(link) => { link.outstanding -= n; }
                 null => {}
@@ -557,6 +557,9 @@ async fn handle(
     return Ok();
 }
 
+/// The most a stream is granted at once, in frames (Web ADR 0024 §2.2): 64 KiB at the default frame size.
+const GRANT_FRAMES: i64 = 4;
+
 /// Credit for `id` (every waiting stream when 0), as far as the windows allow.
 fn grantAll(engine: borrow H2Connection, links: borrow mut IdMap<Link>, id: u32, total: borrow mut i64) {
     if (id != 0) {
@@ -570,7 +573,8 @@ fn grantAll(engine: borrow H2Connection, links: borrow mut IdMap<Link>, id: u32,
 }
 
 /// Grants stream `id` what it asked for, up to its window and the connection's (less what is granted and not yet
-/// sent) and one frame.
+/// sent) and `GRANT_FRAMES` frames: the engine frames what comes (`sendDataOwned`, Web ADR 0024 §2.2), so a stream
+/// sends a few frames a turn with one copy and three messages, and the others still get turns between.
 fn grant(engine: borrow H2Connection, links: borrow mut IdMap<Link>, id: u32, total: borrow mut i64) {
     match (links.getMut(id)) {
         Some(link) => {
@@ -582,9 +586,9 @@ fn grant(engine: borrow H2Connection, links: borrow mut IdMap<Link>, id: u32, to
             if (connectionRoom < room) {
                 room = connectionRoom;
             }
-            let frame = engine.peerSettings().maxFrameSize as i64;
-            if (frame < room) {
-                room = frame;
+            let frames = engine.peerSettings().maxFrameSize as i64 * GRANT_FRAMES;
+            if (frames < room) {
+                room = frames;
             }
             if ((link.want as i64) < room) {
                 room = link.want as i64;
@@ -651,17 +655,39 @@ fn endLink(links: borrow mut IdMap<Link>, id: u32, total: borrow mut i64) {
     }
 }
 
-/// Writes the engine's output within the write timeout.
+/// Writes the engine's output within the write timeout: in one write, or, when DATA payloads were kept whole (Web ADR
+/// 0024 §2.2), in vectored writes of up to eight parts each, so no payload is copied.
 async fn writeOutput(
     conn: borrow mut dyn Transport,
     engine: borrow mut H2Connection,
     limits: Limits,
 ) -> Result<void, NetError> {
-    let out = engine.output();
-    if (out.length == 0) {
+    let count = engine.outputPartCount();
+    let deadline = Deadline.after(limits.writeTimeoutMs);
+    if (count == 1) {
+        let out = engine.output();
+        if (out.length == 0) {
+            return Ok();
+        }
+        await Transports.writeWithin(conn, out, deadline)?;
+        engine.outputWritten();
         return Ok();
     }
-    await Transports.writeWithin(conn, out, Deadline.after(limits.writeTimeoutMs))?;
+    var i: usize = 0;
+    while (i < count) {
+        var parts = IoParts.of(engine.outputPart(i));
+        i += 1;
+        while (i < count) {
+            match (parts.then(engine.outputPart(i))) {
+                Some(more) => {
+                    parts = more;
+                    i += 1;
+                }
+                null => { break; }
+            }
+        }
+        await Transports.writeAllVectoredWithin(conn, borrow parts, deadline)?;
+    }
     engine.outputWritten();
     return Ok();
 }
@@ -890,6 +916,30 @@ impl StreamSink for StreamPort {
             await post(this.outgoing, Outgoing.Data(this.id, chunk, endStream && at == bytes.length))?;
         }
         return Ok();
+    }
+
+    /// `sendData` of bytes it is given (Web ADR 0024 §2.3): when the first grant covers them all, the vector itself
+    /// goes to the connection, no copy; otherwise the granted piece is copied and the rest sent as `sendData` sends.
+    async fn sendDataOwned(borrow mut this, bytes: Vector<u8>, endStream: bool) -> Result<void, HandlerError> {
+        let total = bytes.length;
+        if (total == 0 || total > 1048576) {
+            return await this.sendData(bytes.view(), endStream);
+        }
+        await post(this.outgoing, Outgoing.WantSend(this.id, truncate<u32>(total)))?;
+        let granted = match (await this.credit.recvAsync()) {
+            Ok(Some(g)) => g as usize,
+            Ok(null) => { return Err(HandlerError.Io(NetError.Reset)); },
+            Err(_) => { return Err(HandlerError.Io(NetError.Cancelled)); },
+        };
+        if (granted >= total) {
+            return await post(this.outgoing, Outgoing.Data(this.id, bytes, endStream));
+        }
+        var chunk = Vector<u8>.create();
+        if (failed(chunk.extend(bytes.view()[0..granted]))) {
+            return Err(HandlerError.Internal);
+        }
+        await post(this.outgoing, Outgoing.Data(this.id, chunk, false))?;
+        return await this.sendData(bytes.view()[granted..total], endStream);
     }
 
     async fn push(borrow mut this, path: Slice<u8>) -> Result<bool, HandlerError> {

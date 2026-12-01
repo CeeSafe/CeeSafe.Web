@@ -599,9 +599,10 @@ what an application's metrics and access log record after its handler returns.
 public async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError>
 ```
 
-Writes body bytes. They wait in the response buffer; a full buffer sends the head and the bytes so far. Over
-HTTP/1.1, what is left of a write at least as large as the buffer, once the buffer is empty, goes to the wire
-as it is, without a copy.
+Writes body bytes. They wait in the response buffer; a full buffer sends the head and the bytes so far. What is
+left of a write at least as large as the buffer, once the buffer is empty, is not copied into it: over HTTP/1.1
+it goes to the wire as it is, and over an HTTP/2 or HTTP/3 stream to the stream at once (Web ADR 0024 §2.1). An
+isolated HTTP/1.1 request's (`relayed`) goes through the buffer, so its connection frames it as before.
 
 ### Exchange.sendFile
 
@@ -652,6 +653,16 @@ public async fn send(borrow mut this, status: StatusCode, body: Slice<u8>) -> Re
 ```
 
 Sets `status`, the length of `body`, writes it: a whole small response in one call.
+
+### Exchange.sendOwned
+
+```ceesafe
+public async fn sendOwned(borrow mut this, status: StatusCode, body: Vector<u8>) -> Result<void, HandlerError>
+```
+
+`send` of a body the caller gives away (Web ADR 0024 §2.3): over an HTTP/2 stream with nothing written yet, the
+bytes go to the connection without a copy when one grant of its window covers them (up to four frames, 64 KiB at
+the default frame size); otherwise as `send`.
 
 ### Exchange.switchProtocols
 
@@ -1643,6 +1654,8 @@ public interface StreamSink {
     async fn readBody(borrow mut this, into: SliceMut<u8>) -> Result<usize, HandlerError>;
     async fn sendHead(borrow mut this, fields: HeaderBlock, endStream: bool) -> Result<void, HandlerError>;
     async fn sendData(borrow mut this, bytes: Slice<u8>, endStream: bool) -> Result<void, HandlerError>;
+    async fn sendDataOwned(borrow mut this, bytes: Vector<u8>, endStream: bool) -> Result<void, HandlerError> =>
+        await this.sendData(bytes.view(), endStream);
     async fn sendFile(borrow mut this, file: File, offset: u64, length: u64) -> Result<void, HandlerError> {
         var f = file;
         var piece = match (Transports.fileBuffer(length)) {

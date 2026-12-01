@@ -245,6 +245,30 @@ impl Application for Site {
             }
             return Ok();
         }
+        // Web ADR 0024: `/whole/<n>` sends n bytes of `patterned` with `send`, `/owned/<n>` the same with `sendOwned`;
+        // `/nocontent` writes 20 000 bytes under a 204, which are counted and not sent.
+        let p = path.bytes();
+        let whole = p.startsWith("/whole/".bytes());
+        let owned = p.startsWith("/owned/".bytes());
+        if (whole || owned) {
+            let n = Ascii.parseDecimal(p[7..]) ?? { return Err(HandlerError.Internal); };
+            let body = match (patterned(truncate<usize>(n))) {
+                Ok(b) => b,
+                Err(_) => { return Err(HandlerError.Internal); },
+            };
+            if (owned) {
+                return await exchange.sendOwned(Status.ok(), body);
+            }
+            return await exchange.send(Status.ok(), body.view());
+        }
+        if (Ascii.equals(p, "/nocontent")) {
+            let body = match (patterned(20000)) {
+                Ok(b) => b,
+                Err(_) => { return Err(HandlerError.Internal); },
+            };
+            exchange.setStatus(Status.noContent());
+            return await exchange.write(body.view());
+        }
         return await exchange.send(Status.ok(), "hello".bytes());
     }
 
@@ -620,6 +644,35 @@ fn containsBytes(hay: Slice<u8>, n: Slice<u8>) -> bool {
         }
     }
     return false;
+}
+
+/// `n` bytes whose byte `i` is `i % 251`: a body whose order shows (a prime, so no power-of-two piece repeats it).
+fn patterned(n: usize) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.create();
+    v.reserve(n)?;
+    for (i in 0..n) {
+        v.push(truncate<u8>(i % 251))?;
+    }
+    return Ok(v);
+}
+
+/// Every DATA payload of stream `id` in `out`, in order.
+fn dataOf(out: borrow Vector<u8>, id: u32) -> Result<Vector<u8>, TestFailure> {
+    var body = Vector<u8>.create();
+    let all = out.view();
+    var at: usize = 0;
+    while (at + 9 <= all.length) {
+        let h = Frames.parseHeader(all[at..]) ?? { return Err(TestFailure.create("a frame")); };
+        let n = h.length as usize;
+        if (at + 9 + n > all.length) {
+            return Err(TestFailure.create("a whole frame"));
+        }
+        if (h.kind == FrameTypes.data() && h.stream == id) {
+            grew(body.extend(all[at + 9..at + 9 + n]))?;
+        }
+        at += 9 + n;
+    }
+    return Ok(body);
 }
 
 fn listedOk(r: Result<void, AllocError>) -> Result<void, HandlerError> {

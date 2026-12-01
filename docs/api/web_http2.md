@@ -106,7 +106,25 @@ WINDOW_UPDATE raising the connection's window to `connectionWindow`.
 public fn output(borrow this) -> Slice<u8>
 ```
 
-The bytes to write to the peer.
+The bytes to write to the peer, when `outputPartCount()` is 1; with payloads kept whole (`sendDataOwned`), the
+output is its parts.
+
+### H2Connection.outputPartCount
+
+```ceesafe
+public fn outputPartCount(borrow this) -> usize
+```
+
+How many parts the output is (Web ADR 0024 §2.2): 1 (the output buffer) unless DATA payloads were kept whole,
+then the buffer's pieces between them and the payloads, in order. Empty pieces may be among them.
+
+### H2Connection.outputPart
+
+```ceesafe
+public fn outputPart(borrow this, i: usize) -> Slice<u8>
+```
+
+Part `i` of the output (0 to `outputPartCount() - 1`).
 
 ### H2Connection.outputWritten
 
@@ -210,6 +228,26 @@ public fn sendData(borrow mut this, id: u32, bytes: Slice<u8>, endStream: bool) 
 ```
 
 Queues DATA on `id`: at most `sendAllowance(id)` bytes (any number, even none, with `endStream`).
+
+### H2Connection.sendDataOwned
+
+```ceesafe
+public fn sendDataOwned(borrow mut this, id: u32, bytes: Vector<u8>, endStream: bool) -> Result<void, u32>
+```
+
+Queues DATA on `id`, taking `bytes` (Web ADR 0024 §2.2). A payload of `OWNED_PAYLOAD` bytes or more is kept as it
+came and framed in place: up to `windowAllowance(id)` bytes (not one frame's worth, as `sendData`), cut into
+frames of at most the peer's SETTINGS_MAX_FRAME_SIZE whose headers go to the output and whose payloads are
+parts of it (`outputPart`), not copied. A smaller one is copied as `sendData` copies it, as one more system call
+would cost more than the copy.
+
+### H2Connection.windowAllowance
+
+```ceesafe
+public fn windowAllowance(borrow this, id: u32) -> usize
+```
+
+What may be sent on `id` now: its window and the connection's, not capped by the frame size (Web ADR 0024).
 
 ### H2Connection.resetStream
 

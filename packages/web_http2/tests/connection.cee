@@ -281,6 +281,69 @@ fn a_request_and_its_body() -> Result<void, TestFailure> {
 }
 
 @test
+fn an_owned_payload_is_framed_in_place() -> Result<void, TestFailure> {
+    // Web ADR 0024 §2.2: 40 000 bytes given to the engine are framed where they are, in frames of at most 16 384
+    // bytes, not copied into the output buffer: the output is three frame headers and three pieces of the payload.
+    var c = server()?;
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let get = getBlock("/")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, get.view())?;
+    is("req 1 end; ", feed(mut c, bytes.view())?)?;
+    var response = HeaderBlock.create();
+    grew(response.push(":status".bytes(), "200".bytes(), false))?;
+    match (c.sendHeaders(1, response, false)) {
+        Ok() => {}
+        Err(_) => { return Check.fail("headers"); }
+    }
+    // More than the window (65 535 at first, §6.9.2) is refused, and nothing is queued.
+    match (c.sendDataOwned(1, grewTo(patterned(70000))?, false)) {
+        Ok() => { return Check.fail("past the window"); }
+        Err(_) => {}
+    }
+    Check.equalU64(1, c.outputPartCount() as u64)?;
+    // A small payload is copied, as sendData copies it: still one part.
+    match (c.sendDataOwned(1, grewTo(patterned(100))?, false)) {
+        Ok() => {}
+        Err(_) => { return Check.fail("a small payload"); }
+    }
+    Check.equalU64(1, c.outputPartCount() as u64)?;
+    match (c.sendDataOwned(1, grewTo(patterned(40000))?, true)) {
+        Ok() => {}
+        Err(_) => { return Check.fail("an owned payload"); }
+    }
+    Check.equalU64(7, c.outputPartCount() as u64)?;
+    var whole = Vector<u8>.create();
+    for (i in 0..c.outputPartCount()) {
+        grew(whole.extend(c.outputPart(i)))?;
+    }
+    // As frames: our SETTINGS ack, HEADERS, the small DATA, then 16 384 + 16 384 + 7 232 with END_STREAM on the last.
+    var log = Vector<u8>.create();
+    var at: usize = 0;
+    while (at + 9 <= whole.length) {
+        let h = Frames.parseHeader(whole.view()[at..]) ?? { return Check.fail("a frame"); };
+        append(mut log, frameName(h.kind))?;
+        append(mut log, " ")?;
+        number(mut log, h.length as u64)?;
+        if (h.flags != 0) {
+            append(mut log, " f")?;
+            number(mut log, h.flags as u64)?;
+        }
+        append(mut log, "; ")?;
+        at += 9 + h.length as usize;
+    }
+    Check.isTrue(
+        log.view().endsWith("f4; data 100; data 16384; data 16384; data 7232 f1; ".bytes()),
+        "HEADERS, the small DATA, then three frames of the owned payload, the last ending the stream",
+    )?;
+    let expected = grewTo(patterned(40000))?;
+    let body = dataOf(whole, 1)?;
+    Check.equalBytes(expected.view(), body.view()[100..])?;
+    c.outputWritten();
+    return Check.equalU64(1, c.outputPartCount() as u64);
+}
+
+@test
 fn stream_identifiers_rfc9113_5_1_1() -> Result<void, TestFailure> {
     let get = getBlock("/")?;
     // An even stream from a client, a stream below one already opened, DATA on an idle stream and on stream 0 are

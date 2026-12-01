@@ -216,3 +216,110 @@ async fn a_response_through_window_updates() -> Result<void, TestFailure> {
     Check.isTrue(t.ended[1], "ended")?;
     return Check.isTrue(t.largest <= 16384, "frames within SETTINGS_MAX_FRAME_SIZE");
 }
+
+/// Web ADR 0024: what `path` answers on stream 1, its client's SETTINGS `settings` (hex, empty for none) and, after
+/// the request, a WINDOW_UPDATE of `streamWindow` on it and of `connectionWindow` on the connection (hex, empty for
+/// none).
+async fn bodyOf(path: StringView, settings: StringView, streamWindow: StringView, connectionWindow: StringView) -> Result<Vector<u8>, TestFailure> {
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    if (settings.length > 0) {
+        frameHex(mut bytes, FrameTypes.settings(), 0, 0, settings)?;
+    }
+    let get = getBlock(path)?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, get.view())?;
+    if (streamWindow.length > 0) {
+        frameHex(mut bytes, FrameTypes.windowUpdate(), 0, 1, streamWindow)?;
+    }
+    if (connectionWindow.length > 0) {
+        frameHex(mut bytes, FrameTypes.windowUpdate(), 0, 0, connectionWindow)?;
+    }
+    return await served(bytes, 300);
+}
+
+/// The DATA of stream 1 in `out` is `n` patterned bytes, ended, in frames of at most 16 384 bytes.
+fn wholeAndInOrder(out: borrow Vector<u8>, n: usize, what: StringView) -> Result<void, TestFailure> {
+    let expected = grewTo(patterned(n))?;
+    let body = dataOf(out, 1)?;
+    Check.equalBytes(expected.view(), body.view())?;
+    let t = tally(out)?;
+    Check.isTrue(t.ended[1], what)?;
+    return Check.isTrue(t.largest <= 16384, "frames within SETTINGS_MAX_FRAME_SIZE");
+}
+
+fn grewTo(r: Result<Vector<u8>, AllocError>) -> Result<Vector<u8>, TestFailure> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(TestFailure.create("memory")),
+};
+
+@test
+async fn bodies_about_the_buffer_whole_and_in_order() -> Result<void, TestFailure> {
+    // The response buffer is 16 384 bytes (Limits.writeBufferBytes): one byte less goes through it, as many or more
+    // straight to the stream (Web ADR 0024 §2.1); `sendOwned` gives its vector away (§2.3).
+    let sizes = [16383usize, 16384, 16385, 60000];
+    for (n in sizes) {
+        var path = Vector<u8>.create();
+        grew(path.extend("/whole/".bytes()))?;
+        grew(path.appendUnsigned(n as u64))?;
+        let viaSend = await bodyOf(StringView.fromUtf8(path.view())!, "", "", "")?;
+        wholeAndInOrder(viaSend, n, "send: ended")?;
+        path.clear();
+        grew(path.extend("/owned/".bytes()))?;
+        grew(path.appendUnsigned(n as u64))?;
+        let viaOwned = await bodyOf(StringView.fromUtf8(path.view())!, "", "", "")?;
+        wholeAndInOrder(viaOwned, n, "sendOwned: ended")?;
+    }
+    return Ok();
+}
+
+@test
+async fn a_mebibyte_over_an_open_window_and_a_small_one() -> Result<void, TestFailure> {
+    // Open: SETTINGS_INITIAL_WINDOW_SIZE = 1 MiB and the connection's window opened by 983 041 to 1 MiB, so the first
+    // grant covers the whole body and `sendOwned` moves it to the connection (§2.3).
+    let open = await bodyOf("/owned/1048576", "000400100000", "", "000f0001")?;
+    wholeAndInOrder(open, 1048576, "owned, open window: ended")?;
+    let sent = await bodyOf("/whole/1048576", "000400100000", "", "000f0001")?;
+    wholeAndInOrder(sent, 1048576, "send, open window: ended")?;
+    // Small: a window of 1 000, then WINDOW_UPDATEs to 1 MiB (stream +1 047 576, connection +983 041): the first grant
+    // is a piece, copied, and the rest goes as `sendData` sends it.
+    let small = await bodyOf("/owned/1048576", "0004000003e8", "000ffc18", "000f0001")?;
+    return wholeAndInOrder(small, 1048576, "owned, small window: ended");
+}
+
+@test
+async fn a_body_written_whole_is_not_sent_for_head_or_204() -> Result<void, TestFailure> {
+    // HEAD of 20 000 bytes written whole: the head, no DATA bytes, the stream ended (RFC 9110 §9.3.2).
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let head = blockOf(":method: HEAD\n:scheme: https\n:path: /whole/20000\n:authority: example.test\n")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, head.view())?;
+    let out = await served(bytes, 300)?;
+    let t = tally(out)?;
+    Check.equalU64(1, t.heads[1] as u64)?;
+    Check.equalU64(0, t.bytes[1])?;
+    Check.isTrue(t.ended[1], "HEAD: ended")?;
+    // A 204 with 20 000 bytes written: counted, not sent (RFC 9110 §15.3.5).
+    let none = await bodyOf("/nocontent", "", "", "")?;
+    let n = tally(none)?;
+    Check.equalU64(1, n.heads[1] as u64)?;
+    Check.equalU64(0, n.bytes[1])?;
+    return Check.isTrue(n.ended[1], "204: ended");
+}
+
+@test
+async fn a_stream_reset_before_its_body_leaves_the_connection_serving() -> Result<void, TestFailure> {
+    // Stream 1 asks for 60 000 bytes and is reset at once (CANCEL); what it sends after the reset is dropped
+    // (RFC 9113 §5.4.2) wherever it waits. Stream 3 is answered.
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let big = getBlock("/owned/60000")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, big.view())?;
+    frameHex(mut bytes, FrameTypes.rstStream(), 0, 1, "00000008")?;
+    let hello = getBlock("/hello")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 3, hello.view())?;
+    let out = await served(bytes, 300)?;
+    let three = dataOf(out, 3)?;
+    Check.equalBytes("hello".bytes(), three.view())?;
+    let t = tally(out)?;
+    return Check.isTrue(t.bytes[1] < 60000, "stream 1 not answered whole after its reset");
+}

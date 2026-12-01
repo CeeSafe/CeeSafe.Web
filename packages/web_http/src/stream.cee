@@ -14,6 +14,11 @@ public interface StreamSink {
     /// Sends body bytes, waiting while the flow-control window is closed; `endStream` ends the response.
     async fn sendData(borrow mut this, bytes: Slice<u8>, endStream: bool) -> Result<void, HandlerError>;
 
+    /// Sends body bytes it is given (Web ADR 0024 §2.3; `Exchange.sendOwned`), as `sendData` does. The default sends
+    /// them with `sendData`; an HTTP/2 stream moves them to its connection without a copy where its window allows.
+    async fn sendDataOwned(borrow mut this, bytes: Vector<u8>, endStream: bool) -> Result<void, HandlerError> =>
+        await this.sendData(bytes.view(), endStream);
+
     /// Sends `length` bytes of `file` from `offset` as body, after the head (Web ADR 0020; `Exchange.sendFileOwned`).
     /// The default reads it in pieces of up to 16 KiB on a worker thread and sends each with `sendData`, as an HTTP/2
     /// or HTTP/3 stream must. An isolated HTTP/1.1 request's sink gives the file to its connection's task, which
