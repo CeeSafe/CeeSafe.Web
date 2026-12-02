@@ -1,11 +1,8 @@
 # Web ADR 0028 — A drain closes the listener, so new connections are refused at once
 
-**Status:** proposed 2026-12-02, with CeeSafe ADR 0297, for CosmoStore's gap G45 (its ADR-0155 slice 1; the owner: "Go
-ahead with the defaults"). Implemented on branch `g45-drain-closes-listener`; needs a ceesafec with CeeSafe ADR 0297
-(`AsyncTcpListener.stopAccepting`), not yet released: the release after 0.95.43. Not on main until that release exists
+**Status:** accepted 2026-12-02 (the owner: "I accept CeeSafe ADR 0297 and Web ADR 0028. Go ahead"), with CeeSafe
+ADR 0297, for CosmoStore's gap G45 (its ADR-0155 slice 1). Needs ceesafec 0.95.46, main's minimum from that day
 (`docs/toolchain.md`).
-**Scope:** `web_transport`: `Incoming.stop` (a default method), `Listener.stopAccepting`, `MockIncoming`'s `stop`, and
-both `ConnectionServer.run` and `runIsolated`; tests in `tests/server.cee` and `tests/isolated.cee`.
 
 ## 1. Context
 
