@@ -903,6 +903,15 @@ public fn push(borrow mut this, name: Slice<u8>, value: Slice<u8>, sensitive: bo
 
 Appends a field.
 
+### HeaderBlock.pushLowered
+
+```ceesafe
+public fn pushLowered(borrow mut this, name: Slice<u8>, value: Slice<u8>) -> Result<void, AllocError>
+```
+
+Appends a field with its name in lower case (as HTTP/2 sends names, RFC 9113 §8.2.1), sensitive when
+`sensitiveByDefault` says so of the lowered name.
+
 ## enum HeaderName
 
 ```ceesafe
@@ -1723,6 +1732,37 @@ public struct NoStream
 
 The sink of an HTTP/1.1 exchange, which has no stream: every call is `Internal`, and nothing is pushed.
 
+### NoStream.readBody
+
+```ceesafe
+async fn readBody(borrow mut this, into: SliceMut<u8>) -> Result<usize, HandlerError>
+```
+
+### NoStream.sendHead
+
+```ceesafe
+async fn sendHead(borrow mut this, fields: HeaderBlock, endStream: bool) -> Result<void, HandlerError>
+```
+
+### NoStream.sendData
+
+```ceesafe
+async fn sendData(borrow mut this, bytes: Slice<u8>, endStream: bool) -> Result<void, HandlerError>
+```
+
+### NoStream.push
+
+```ceesafe
+async fn push(borrow mut this, path: Slice<u8>) -> Result<bool, HandlerError>
+```
+
+### NoStream.copyTrailers
+
+```ceesafe
+@effects(alloc)
+fn copyTrailers(borrow this, into: borrow mut HeaderBlock) -> Result<void, AllocError>
+```
+
 Implements `StreamSink`.
 
 ## struct NoTransport
@@ -1732,6 +1772,64 @@ public struct NoTransport
 ```
 
 The transport of a stream's exchange, which has none of its own: reads end, writes fail.
+
+### NoTransport.read
+
+```ceesafe
+async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+### NoTransport.write
+
+```ceesafe
+async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError>
+```
+
+### NoTransport.writeVectored
+
+```ceesafe
+async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>
+```
+
+### NoTransport.sendFile
+
+```ceesafe
+async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError>
+```
+
+### NoTransport.shutdownWrite
+
+```ceesafe
+async fn shutdownWrite(borrow mut this) -> Result<void, NetError>
+```
+
+### NoTransport.alpn
+
+```ceesafe
+@effects()
+fn alpn(borrow this) -> Alpn
+```
+
+### NoTransport.peerAddress
+
+```ceesafe
+@effects()
+fn peerAddress(borrow this) -> SocketAddress?
+```
+
+### NoTransport.localAddress
+
+```ceesafe
+@effects()
+fn localAddress(borrow this) -> SocketAddress?
+```
+
+### NoTransport.peerIdentity
+
+```ceesafe
+@effects(alloc)
+fn peerIdentity(borrow this, into: borrow mut PeerIdentity) -> bool
+```
 
 Implements `Transport`.
 

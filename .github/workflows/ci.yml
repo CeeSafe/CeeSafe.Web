@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CEESAFE_VERSION: v0.80.0 # main's minimum from 2026-11-21 (docs/toolchain.md)
+  CEESAFE_VERSION: v0.95.41 # main's minimum from 2026-12-01 (docs/toolchain.md: Web ADR 0025)
 
 jobs:
   test:
@@ -260,7 +260,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - env:
-          CEESAFE_VERSION: v0.78.1 # CeeSafe's release stage 0 since 2026-11-20 (its tools/bootstrap_release.sh): main's sources need 0.78.1's language
+          CEESAFE_VERSION: v0.95.10 # CeeSafe's release stage 0 since 2026-11-25 (its tools/bootstrap_release.sh): main's sources need 0.95.10's language
         run: |
           sudo apt-get install -y libssl-dev
           curl -fsSL https://ceesafe.github.io/CeeSafe/install.sh | sh

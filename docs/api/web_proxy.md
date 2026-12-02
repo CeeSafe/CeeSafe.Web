@@ -428,6 +428,27 @@ public struct ProxyHandler
 
 Serves requests for a `ReverseProxy`.
 
+### ProxyHandler.handle
+
+```ceesafe
+async fn handle(
+    borrow this,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    connection: borrow ConnectionContext,
+) -> Result<void, HandlerError>
+```
+
+### ProxyHandler.beforeHead
+
+```ceesafe
+async fn beforeHead(
+    borrow this,
+    request: borrow Request,
+    head: borrow mut ResponseHead,
+) -> Result<void, HandlerError>
+```
+
 Implements `Application`.
 
 ## struct ProxyRoute
@@ -438,5 +459,16 @@ public struct ProxyRoute<S>
 
 A `ReverseProxy` on one route of a `Router<S>` (Web ADR 0012 §3: a route or the whole server can be a proxy). The
 proxy reads none of the application's state; `S` only names the router it is mounted on.
+
+### ProxyRoute.handle
+
+```ceesafe
+async fn handle(
+    borrow this,
+    ctx: borrow mut RequestContext<S>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError>
+```
 
 Implements `Handler<S>`.

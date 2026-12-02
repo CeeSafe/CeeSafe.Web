@@ -215,6 +215,66 @@ public fn isPoisoned(borrow this) -> bool
 
 Whether a failed or cancelled write poisoned it.
 
+### MockTransport.read
+
+```ceesafe
+async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+### MockTransport.write
+
+```ceesafe
+async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError>
+```
+
+### MockTransport.sendFile
+
+```ceesafe
+async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError>
+```
+
+Copies through `write` (`Transports.copyFile`), counting the call.
+
+### MockTransport.writeVectored
+
+```ceesafe
+async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>
+```
+
+### MockTransport.shutdownWrite
+
+```ceesafe
+async fn shutdownWrite(borrow mut this) -> Result<void, NetError>
+```
+
+### MockTransport.alpn
+
+```ceesafe
+@effects()
+fn alpn(borrow this) -> Alpn
+```
+
+### MockTransport.peerAddress
+
+```ceesafe
+@effects()
+fn peerAddress(borrow this) -> SocketAddress?
+```
+
+### MockTransport.localAddress
+
+```ceesafe
+@effects()
+fn localAddress(borrow this) -> SocketAddress?
+```
+
+### MockTransport.peerIdentity
+
+```ceesafe
+@effects(alloc)
+fn peerIdentity(borrow this, into: borrow mut PeerIdentity) -> bool
+```
+
 Implements `Transport`.
 
 ## struct PlainStream
@@ -265,6 +325,64 @@ public fn isMock(borrow this) -> bool
 
 Whether it is a mock.
 
+### PlainStream.read
+
+```ceesafe
+async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+### PlainStream.write
+
+```ceesafe
+async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError>
+```
+
+### PlainStream.writeVectored
+
+```ceesafe
+async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>
+```
+
+### PlainStream.sendFile
+
+```ceesafe
+async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError>
+```
+
+### PlainStream.shutdownWrite
+
+```ceesafe
+async fn shutdownWrite(borrow mut this) -> Result<void, NetError>
+```
+
+### PlainStream.alpn
+
+```ceesafe
+@effects()
+fn alpn(borrow this) -> Alpn
+```
+
+### PlainStream.peerAddress
+
+```ceesafe
+@effects()
+fn peerAddress(borrow this) -> SocketAddress?
+```
+
+### PlainStream.localAddress
+
+```ceesafe
+@effects()
+fn localAddress(borrow this) -> SocketAddress?
+```
+
+### PlainStream.peerIdentity
+
+```ceesafe
+@effects(alloc)
+fn peerIdentity(borrow this, into: borrow mut PeerIdentity) -> bool
+```
+
 Implements `Transport`.
 
 ## interface Acceptor
@@ -301,6 +419,12 @@ public struct PlainAcceptor
 
 The acceptor for plain connections: boxes the stream as it is.
 
+### PlainAcceptor.accept
+
+```ceesafe
+async fn accept(borrow this, stream: PlainStream, deadline: Deadline) -> Result<Box<dyn Transport>, NetError>
+```
+
 Implements `Acceptor`.
 
 ## struct PlainConnector
@@ -310,6 +434,17 @@ public struct PlainConnector
 ```
 
 The connector for plain connections: boxes the stream as it is.
+
+### PlainConnector.connect
+
+```ceesafe
+async fn connect(
+    borrow this,
+    stream: PlainStream,
+    host: StringView,
+    deadline: Deadline,
+) -> Result<Box<dyn Transport + Send>, NetError>
+```
 
 Implements `Connector`.
 
@@ -525,6 +660,12 @@ public fn close(borrow this)
 
 No more connections: once the queue is empty, `next` returns `Err(Closed)`.
 
+### MockIncoming.next
+
+```ceesafe
+async fn next(borrow this) -> Result<PlainStream, NetError>
+```
+
 Implements `Incoming`.
 
 ## struct ServerReport
@@ -664,6 +805,69 @@ public fn isPoisoned(borrow this) -> bool
 
 Whether a failed or cancelled write poisoned it (Web ADR 0001 §3.4).
 
+### TcpTransport.read
+
+```ceesafe
+async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+### TcpTransport.write
+
+```ceesafe
+async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError>
+```
+
+### TcpTransport.writeVectored
+
+```ceesafe
+async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>
+```
+
+One `sendmsg`-style step (lib/std `AsyncTcpStream.writeVectored`, ADR 0045 §3.2), poisoning on failure.
+
+### TcpTransport.sendFile
+
+```ceesafe
+async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError>
+```
+
+lib/std's `sendFileAll` (CeeSafe ADR 0051): `sendfile` or `TransmitFile`, nothing copied, or its bounded copy
+where the kernel refuses. Poisons on failure, as `write`.
+
+### TcpTransport.shutdownWrite
+
+```ceesafe
+async fn shutdownWrite(borrow mut this) -> Result<void, NetError>
+```
+
+### TcpTransport.alpn
+
+```ceesafe
+@effects()
+fn alpn(borrow this) -> Alpn
+```
+
+### TcpTransport.peerAddress
+
+```ceesafe
+@effects()
+fn peerAddress(borrow this) -> SocketAddress?
+```
+
+### TcpTransport.localAddress
+
+```ceesafe
+@effects()
+fn localAddress(borrow this) -> SocketAddress?
+```
+
+### TcpTransport.peerIdentity
+
+```ceesafe
+@effects(alloc)
+fn peerIdentity(borrow this, into: borrow mut PeerIdentity) -> bool
+```
+
 Implements `Transport`.
 
 ## struct Listener
@@ -723,5 +927,11 @@ public async fn accept(borrow this) -> Result<PlainStream, NetError>
 ```
 
 The next connection; the task waits until one arrives.
+
+### Listener.next
+
+```ceesafe
+async fn next(borrow this) -> Result<PlainStream, NetError>
+```
 
 Implements `Incoming`.

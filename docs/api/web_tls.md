@@ -354,6 +354,79 @@ This connection as a reader and a writer that may run at once, in two tasks of o
 relay's two directions, or a session that reads while it writes. TCP only; a mock, a poisoned transport, or a
 stream whose writing was shut is `Err(NetError.Closed)`.
 
+### TlsTransport.read
+
+```ceesafe
+async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+Decrypted bytes: at least one, or 0 at the end (the peer's close_notify, or the stream ending without one:
+HTTP's own framing finds a body cut short).
+Safety: wt_read writes at most `buffer.length` bytes into it.
+
+### TlsTransport.write
+
+```ceesafe
+async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError>
+```
+
+### TlsTransport.writeVectored
+
+```ceesafe
+async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>
+```
+
+Encrypts every part, then writes the records in as few writes as fit: all of `parts`, or an error.
+
+### TlsTransport.sendFile
+
+```ceesafe
+async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError>
+```
+
+Positioned reads of one record's plaintext (16 KiB) on a worker thread, each encrypted and written
+(`Transports.copyFile`, Web ADR 0013 §3.3): the kernel cannot encrypt, so the bytes pass through.
+
+### TlsTransport.shutdownWrite
+
+```ceesafe
+async fn shutdownWrite(borrow mut this) -> Result<void, NetError>
+```
+
+Sends close_notify, then ends the stream's writing.
+Safety: `conn` is this transport's live context.
+
+### TlsTransport.alpn
+
+```ceesafe
+@effects()
+fn alpn(borrow this) -> Alpn
+```
+
+### TlsTransport.peerAddress
+
+```ceesafe
+@effects()
+fn peerAddress(borrow this) -> SocketAddress?
+```
+
+### TlsTransport.localAddress
+
+```ceesafe
+@effects()
+fn localAddress(borrow this) -> SocketAddress?
+```
+
+### TlsTransport.peerIdentity
+
+```ceesafe
+@effects(alloc)
+fn peerIdentity(borrow this, into: borrow mut PeerIdentity) -> bool
+```
+
+The verified certificate the peer presented: a client's under client authentication, a server's always.
+Safety: each shim call copies at most the local buffer's length into it.
+
 Implements `Transport`.
 
 ## struct TlsAcceptor
@@ -381,6 +454,12 @@ public fn create(config: TlsConfig) -> Result<TlsAcceptor, TlsSetupError>
 
 An acceptor presenting `config` (a server configuration).
 
+### TlsAcceptor.accept
+
+```ceesafe
+async fn accept(borrow this, stream: PlainStream, deadline: Deadline) -> Result<Box<dyn Transport>, NetError>
+```
+
 Implements `Acceptor`.
 
 ## struct TlsConnector
@@ -399,6 +478,17 @@ public fn create(config: TlsConfig) -> Result<TlsConnector, TlsSetupError>
 ```
 
 A connector with `config` (a client configuration).
+
+### TlsConnector.connect
+
+```ceesafe
+async fn connect(
+    borrow this,
+    stream: PlainStream,
+    host: StringView,
+    deadline: Deadline,
+) -> Result<Box<dyn Transport + Send>, NetError>
+```
 
 Implements `Connector`.
 

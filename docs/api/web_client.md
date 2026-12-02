@@ -102,6 +102,33 @@ public struct NoBody
 
 No body.
 
+### NoBody.length
+
+```ceesafe
+@effects()
+fn length(borrow this) -> u64?
+```
+
+### NoBody.read
+
+```ceesafe
+async fn read(borrow mut this, into: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+### NoBody.rewind
+
+```ceesafe
+@effects()
+fn rewind(borrow mut this) -> bool
+```
+
+### NoBody.copyTrailers
+
+```ceesafe
+@effects(alloc)
+fn copyTrailers(borrow this, into: borrow mut HeaderBlock) -> Result<void, AllocError>
+```
+
 Implements `BodySource`.
 
 ## struct BytesBody
@@ -120,6 +147,33 @@ public fn of(bytes: Slice<u8>) -> Result<BytesBody, ClientError>
 ```
 
 A body of a copy of `bytes`.
+
+### BytesBody.length
+
+```ceesafe
+@effects()
+fn length(borrow this) -> u64?
+```
+
+### BytesBody.read
+
+```ceesafe
+async fn read(borrow mut this, into: SliceMut<u8>) -> Result<usize, NetError>
+```
+
+### BytesBody.rewind
+
+```ceesafe
+@effects()
+fn rewind(borrow mut this) -> bool
+```
+
+### BytesBody.copyTrailers
+
+```ceesafe
+@effects(alloc)
+fn copyTrailers(borrow this, into: borrow mut HeaderBlock) -> Result<void, AllocError>
+```
 
 Implements `BodySource`.
 
@@ -382,6 +436,12 @@ public struct SystemResolver
 
 The system's resolver (lib/std's AsyncDns, CeeSafe ADR 0048). An IP literal resolves to itself without DNS.
 
+### SystemResolver.resolve
+
+```ceesafe
+async fn resolve(borrow this, host: StringView, port: u16) -> Result<Vector<SocketAddress>, NetError>
+```
+
 Implements `Resolver`.
 
 ## interface DialJob
@@ -412,6 +472,13 @@ public struct TcpDialer
 ```
 
 TCP.
+
+### TcpDialer.job
+
+```ceesafe
+@effects(alloc)
+fn job(borrow this, address: SocketAddress) -> Result<Box<dyn DialJob>, NetError>
+```
 
 Implements `Dialer`.
 
@@ -578,6 +645,18 @@ public fn compressing(borrow this) -> bool
 ```
 
 Whether permessage-deflate was agreed.
+
+### WebSocketConnection.readSome
+
+```ceesafe
+async fn readSome(borrow mut this, into: SliceMut<u8>) -> Result<usize, HandlerError>
+```
+
+### WebSocketConnection.writeAll
+
+```ceesafe
+async fn writeAll(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError>
+```
 
 Implements `RawLink`.
 

@@ -119,6 +119,17 @@ public fn create(root: StringView, options: StaticOptions) -> Result<StaticFiles
 
 Serves the files under `root`, a directory path without a trailing `/` (one is dropped).
 
+### StaticFiles.handle
+
+```ceesafe
+async fn handle(
+    borrow this,
+    ctx: borrow mut RequestContext<S>,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+) -> Result<void, HandlerError>
+```
+
 Implements `Handler<S>`.
 
 ## struct MediaTypes

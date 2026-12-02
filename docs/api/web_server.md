@@ -397,6 +397,43 @@ public async fn runIsolated(
 handler ends its connection, whose socket is shut, and the server goes on. The report counts the crashes; what a
 crashed connection held is leaked, and `Isolation.report()` counts its memory.
 
+### Server.serve
+
+```ceesafe
+async fn serve(
+    borrow this,
+    conn: borrow mut dyn Transport,
+    ctx: borrow ConnectionContext,
+) -> Result<void, NetError>
+```
+
+### Server.handle
+
+```ceesafe
+async fn handle(
+    borrow this,
+    request: borrow Request,
+    exchange: borrow mut Exchange,
+    connection: borrow ConnectionContext,
+) -> Result<void, HandlerError>
+```
+
+Routes the request, runs every middleware's `before` in order, then the route's handler. A path with no
+route is 404; a path with routes but none for the method is 405 with `Allow`, or 204 with `Allow` for OPTIONS
+(RFC 9110 §9.3.7, §15.5.6). `OPTIONS *` is 204.
+
+### Server.beforeHead
+
+```ceesafe
+async fn beforeHead(
+    borrow this,
+    request: borrow Request,
+    head: borrow mut ResponseHead,
+) -> Result<void, HandlerError>
+```
+
+Every middleware's `after`, in reverse order.
+
 Implements `ConnectionHandler`.
 
 Implements `Application`.
@@ -410,6 +447,24 @@ public struct HttpService
 An application served over HTTP/1.1 and HTTP/2: the protocol is chosen per connection (Web ADR 0011 §3.2). With
 `Limits.isolateRequests`, each HTTP/1.1 request runs in its own isolated task (`web_http1.serveIsolated`, Web ADR
 0017); HTTP/2 streams always do (Web ADR 0016 §2.3).
+
+### HttpService.serve
+
+```ceesafe
+async fn serve(
+    borrow this,
+    conn: borrow mut dyn Transport,
+    ctx: borrow ConnectionContext,
+) -> Result<void, NetError>
+```
+
+### HttpService.of
+
+```ceesafe
+public fn of(app: Arc<Box<dyn Application + Send + Share>>, limits: Limits) -> HttpService
+```
+
+The service of a shared application (`applicationOf`), its requests held to `limits`.
 
 Implements `ConnectionHandler`.
 

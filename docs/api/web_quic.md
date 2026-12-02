@@ -654,6 +654,12 @@ public fn create(root: StringView) -> Result<HqFiles, AllocError>
 
 Serves the files under `root` (a directory path without a trailing `/`).
 
+### HqFiles.connection
+
+```ceesafe
+async fn connection(borrow this, link: borrow mut QuicLink) -> Result<void, QuicError>
+```
+
 Implements `QuicApplication`.
 
 ## struct QuicLibrary
