@@ -387,7 +387,12 @@ async fn drain_sends_goaway_finishes_and_closes() -> Result<void, TestFailure> {
 
 /// Requests sent, then cancelled before their answers, `n` of them in batches of 50: each batch's HEADERS reach the
 /// server (its handlers start: `/slow` waits 300 ms) before the batch is reset.
-async fn cancelMany(c: borrow mut TestClient, n: usize) -> Result<void, TestFailure> {
+async fn cancelMany(c: borrow mut TestClient, n: usize) -> Result<void, TestFailure> =>
+    await cancelManyWith(c, n, true);
+
+/// `cancelMany`, each request's reset sent with the request itself when `between` is false: no turn between them, so
+/// the server reads both in one turn, before the request's head is complete.
+async fn cancelManyWith(c: borrow mut TestClient, n: usize, between: bool) -> Result<void, TestFailure> {
     var done: usize = 0;
     while (done < n && !c.closed) {
         let batch = if (n - done < 50) n - done else 50;
@@ -418,8 +423,10 @@ async fn cancelMany(c: borrow mut TestClient, n: usize) -> Result<void, TestFail
             h3(c.h3.request(stream, f, false), "a request")?;
             mem(streams.push(stream))?;
         }
-        await c.turn(2)?;
-        await c.turn(2)?;
+        if (between) {
+            await c.turn(2)?;
+            await c.turn(2)?;
+        }
         for (s in streams.view()) {
             c.cancel(s)?;
         }
@@ -457,6 +464,48 @@ async fn resetFlood(tls: borrow QuicTls, server: SocketAddress) -> Result<void, 
         null => { return Err(TestFailure.create("the reset flood closes the connection")); }
     }
     return Ok();
+}
+
+/// The rapid-reset guard counts a reset that comes with its request (CVE-2023-44487, Web ADR 0014 §3.6): 300 requests,
+/// each reset in the same packets as its head, close the connection with H3_EXCESSIVE_LOAD. Before the guard counted
+/// request streams whose head was not yet complete, these were never counted.
+async fn resetWithRequest(tls: borrow QuicTls, server: SocketAddress) -> Result<void, TestFailure> {
+    var c = await TestClient.connect(tls, server)?;
+    await cancelManyWith(mut c, 300, false)?;
+    let deadline = Clock.monotonicNanos() + 5000000000;
+    while (!c.closed && Clock.monotonicNanos() < deadline) {
+        await c.turn(10)?;
+    }
+    match (c.closeCode) {
+        Some(code) => { return Check.equalU64(0x107, code); }
+        null => { return Err(TestFailure.create("requests reset as they are sent close the connection")); }
+    }
+}
+
+@test
+async fn a_reset_sent_with_its_request_counts() -> Result<void, TestFailure> {
+    let s = setup()?;
+    let drain = match (Drain.create()) {
+        Ok(d) => d,
+        Err(_) => { return Err(TestFailure.create("out of memory")); },
+    };
+    let socket = s.socket;
+    let local = s.local;
+    let tls = s.tls;
+    let app = s.app;
+    let raced: Result<Raced<Ended>, AsyncError> = await Async.race(
+        async move () => {
+            let _ = await Http3Server.serve(socket, local, tls, app, Limits.defaults(), drain, Http3Options.defaults());
+            return Ok(Ended.Server);
+        },
+        async () => {
+            match (await resetWithRequest(s.clientTls, local)) {
+                Ok() => { return Ok(Ended.Client); }
+                Err(e) => { return Ok(Ended.ClientFailed(e)); }
+            }
+        },
+    );
+    return outcome(raced);
 }
 
 @test

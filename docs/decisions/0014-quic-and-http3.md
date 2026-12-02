@@ -897,3 +897,20 @@ The owner's decision: ngtcp2 and nghttp3 are packages of their own in CeeSafeLib
   from `upstream/`; run on the moved files, it reproduced them byte for byte.
 - **The fuzz harnesses** build from CeeSafeLibs at the pinned commit (`tools/ceesafelibs.sh`).
 - **Checked:** `web_quic`'s 26 tests and `web_http3`'s 13; `examples/h3` answered curl over HTTP/3.
+
+## 21. Amendment 14 (2026-12-03: a reset that comes with its request counts)
+
+- **The gap:** the rapid-reset guard counted a reset only when the request's link existed. A turn reads every QUIC
+  event first, resets among them, and makes the links after, from nghttp3's events. A request whose head and reset
+  came in the same turn was never counted, so a client that sends each request with its reset (CVE-2023-44487's
+  pattern) could reset without limit. Found when `rapid_reset_closes` failed on Windows from ceesafec 0.83.0 on (CeeSafe
+  ADR 0191's executor reads datagrams in other batches; bisected on Windows on ARM: 0.82.0 passed ten runs of ten,
+  0.83.0 failed), and reproduced on every platform by the test below.
+- **The guard now also counts a reset of a request stream whose head is not complete:** a client-initiated
+  bidirectional stream (RFC 9114 §6.1) is pending from `StreamOpened` until its head ends (answered 425, or started)
+  or it closes. A reset after the response, such as the one a client sends for STOP_SENDING, still does not count.
+- **Checked:** `web_http3` 15 tests (from 14): `a_reset_sent_with_its_request_counts` sends 300 requests, each reset in
+  the same packets as its head, and expects H3_EXCESSIVE_LOAD; it failed three runs of three before (macOS arm64) and
+  passes after. On Windows on ARM with ceesafec 0.95.41, `rapid_reset_closes` passed ten runs of ten after the fix (it
+  failed five of ten before). macOS arm64 with the 0.95.46 release: `check`, `fmt --check`, `doc --missing`,
+  `check_layers` and `api_check` clean.

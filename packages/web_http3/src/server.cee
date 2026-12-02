@@ -196,6 +196,11 @@ async fn run(
     var heads = HashMap<u64, HeaderBlock>.create();
     // Streams whose data came in 0-RTT (QUIC's EarlyData; only with `QuicTls.allowEarlyData`).
     var early = HashMap<u64, u8>.create();
+    // Request streams the client opened whose head is not yet complete (Web ADR 0014 §3.6): a reset of one counts
+    // toward the rapid-reset guard as a live request's does. A request's data and its reset can come in the same turn,
+    // before its link exists, and must count then too, or a client that sends each request with its reset is never
+    // counted (CVE-2023-44487).
+    var pending = HashMap<u64, u8>.create();
     var started = false;
     // The rapid-reset guard: resets of live requests in the current second.
     var resets: u32 = 0;
@@ -217,8 +222,22 @@ async fn run(
                         Err(_) => { return Err(QuicError.NoMemory); }
                     }
                 }
+                QuicEvent.StreamOpened(stream) => {
+                    if (truncate<u64>(stream) & 3 == 0) {
+                        // a client-initiated bidirectional stream: a request (RFC 9114 §6.1)
+                        match (pending.put(truncate<u64>(stream), 1)) {
+                            Ok(_) => {}
+                            Err(_) => { return Err(QuicError.NoMemory); }
+                        }
+                    }
+                }
+                QuicEvent.StreamClosed(stream, _) => {
+                    let _ = pending.remove(truncate<u64>(stream));
+                }
                 QuicEvent.StreamReset(stream, _) => {
-                    if (links.get(truncate<u64>(stream)).isSome()) {
+                    let key = truncate<u64>(stream);
+                    let live = links.get(key).isSome() || pending.remove(key).isSome();
+                    if (live) {
                         let now = Timer.now();
                         if (now >= resetsSince + 1000) {
                             resets = 0;
@@ -304,6 +323,7 @@ async fn run(
                             null => {}
                         }
                     } else {
+                        let _ = pending.remove(key); // answered or started below: its link counts from now on
                         let head = match (heads.remove(key)) {
                             Some(h) => h,
                             null => HeaderBlock.create(),
