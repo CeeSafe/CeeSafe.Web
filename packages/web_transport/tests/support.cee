@@ -50,6 +50,9 @@ async fn nap(ms: u64) -> Result<void, NetError> {
 /// listed (Windows) or does not follow the descriptors (FreeBSD without fdescfs lists only 0, 1 and 2), which shows
 /// as a listing that does not grow while one more socket is open.
 fn openDescriptors() -> usize? {
+    // The process's first listener also makes the runtime's placeholder for stopped listeners, kept for the process
+    // (CeeSafe ADR 0297): made before counting, so it is in both counts.
+    let first = listedWithProbe();
     let n = listedDescriptors()?;
     let withProbe = listedWithProbe()?;
     if (withProbe != n + 1) {

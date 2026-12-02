@@ -197,7 +197,17 @@ public struct Listener {
         }
     }
 
-    /// The next connection; the task waits until one arrives.
+    /// Stops accepting (CeeSafe ADR 0297, Web ADR 0028): the socket closes now, so the kernel refuses new clients at
+    /// once; an `accept` waiting or called after it is `Err(Closed)`. A second stop does nothing. `Unsupported` where
+    /// the runtime has no such stop (Windows, the interpreter), and the listener is left as it was.
+    public fn stopAccepting(borrow this) -> Result<void, NetError> {
+        match (this.listener.stopAccepting()) {
+            Ok() => { return Ok(); }
+            Err(e) => { return Err(NetErrors.fromIo(e)); }
+        }
+    }
+
+    /// The next connection; the task waits until one arrives. `Err(Closed)` once `stopAccepting` has run.
     public async fn accept(borrow this) -> Result<PlainStream, NetError> {
         match (await this.listener.accept()) {
             Ok(s) => {

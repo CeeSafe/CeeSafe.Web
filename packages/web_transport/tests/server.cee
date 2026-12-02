@@ -475,6 +475,102 @@ async fn resetOverTcpChecks() -> Result<void, TestFailure> {
     return Ok();
 }
 
+/// Reads what the client sent, waits `ms` (a request in flight through the drain), then echoes it.
+struct LateEchoHandler {
+    ms: u64;
+}
+
+impl ConnectionHandler for LateEchoHandler {
+    async fn serve(
+        borrow this,
+        conn: borrow mut dyn Transport,
+        ctx: borrow ConnectionContext,
+    ) -> Result<void, NetError> {
+        var buf = [0u8; 16];
+        let n = await conn.read(mut buf[..])?;
+        await nap(this.ms)?;
+        await conn.write(buf[0..n])?;
+        return Ok();
+    }
+}
+
+/// Whether this system's listeners stop (CeeSafe ADR 0297): not on Windows or under `ceesafec run --interp`, where
+/// `stopAccepting` is `Unsupported` and a drain leaves new clients in the backlog, as before. Asked of a listener of
+/// its own.
+fn stopsWork() -> bool {
+    match (Listener.bind("127.0.0.1", 0)) {
+        Ok(probe) => {
+            return match (probe.stopAccepting()) {
+                Ok() => true,
+                Err(_) => false,
+            };
+        }
+        Err(_) => { return false; }
+    }
+}
+
+/// The client side of a drain with a request in flight (Web ADR 0028): sends, gives the handler time to take it,
+/// starts the drain, then connects again. `refused`: the new connect was refused within a second; `answered`: the
+/// request in flight was echoed.
+async fn drainWithRequestInFlight(
+    port: u16,
+    drain: borrow Drain,
+    refused: borrow mut bool,
+    answered: borrow mut bool,
+) -> Result<void, NetError> {
+    var c = await TcpTransport.connect("127.0.0.1", port)?;
+    await c.write("hello".bytes())?;
+    await nap(100)?; // accepted, and the handler has the bytes: its 500 ms have begun
+    drain.start();
+    await nap(20)?; // the drain's task runs, and stops the listener
+    let began = Timer.now();
+    let late = await TcpTransport.connect("127.0.0.1", port);
+    let took = Timer.now() - began;
+    *refused = match (late) {
+        Err(NetError.Io(IoError.ConnectionRefused)) => took < 1000,
+        _ => false,
+    };
+    var buf = [0u8; 16];
+    var got: usize = 0;
+    while (got < 5) {
+        let n = await c.read(mut buf[got..])?;
+        if (n == 0) {
+            break;
+        }
+        got += n;
+    }
+    *answered = got == 5 && buf[0..5] == "hello".bytes();
+    return Ok();
+}
+
+/// A drain with a request in flight (Web ADR 0028): a new client is refused at once, not left in the backlog for the
+/// grace; the request in flight is answered and counted as served. Where listeners cannot stop, only the latter.
+async fn drainRefusesOverTcpChecks() -> Result<void, TestFailure> {
+    let stops = stopsWork();
+    let listener = net(Listener.bind("127.0.0.1", 0))?;
+    let port = net(listener.port())?;
+    let drain = net(Drain.create())?;
+    let h = LateEchoHandler { ms: 500 };
+    let a = PlainAcceptor {};
+    let l = serverLimits(2, 3000);
+    var r = emptyReport();
+    var refused = false;
+    var answered = false;
+    netDone(await Async.scope(NetError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            r = await ConnectionServer.run(listener, a, h, l, drain)?;
+            return Ok();
+        });
+        s.spawn(async () => await drainWithRequestInFlight(port, drain, mut refused, mut answered));
+    }))?;
+    if (stops) {
+        Check.isTrue(refused, "a client during the drain is refused within a second")?;
+    }
+    Check.isTrue(answered, "the request in flight is answered")?;
+    Check.isTrue(r.accepted == 1 && r.served == 1 && !r.forced, "the drain served the one connection in flight")?;
+    return Ok();
+}
+
 /// 20 TCP clients one after another through 64 workers: the turn goes to the worker idle the shortest time, so the
 /// two that take turns serve them all, and the other 62 frames are never touched (`Turns`). Taken oldest first, as
 /// before, each client had a worker of its own.
@@ -534,6 +630,17 @@ fn server_reuses_the_last_idle_worker() -> Result<void, TestFailure> {
 fn server_over_tcp() -> Result<void, TestFailure> {
     let before = openDescriptors();
     match (Async.run(overTcpChecks())) {
+        Ok() => {}
+        Err(failure) => { return Err(failure); }
+    }
+    Check.isTrue(descriptorsBackTo(before), "descriptors back to the baseline")?;
+    return Ok();
+}
+
+@test
+fn server_drain_refuses_new_connections() -> Result<void, TestFailure> {
+    let before = openDescriptors();
+    match (Async.run(drainRefusesOverTcpChecks())) {
         Ok() => {}
         Err(failure) => { return Err(failure); }
     }

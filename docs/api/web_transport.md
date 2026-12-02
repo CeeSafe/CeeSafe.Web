@@ -608,6 +608,8 @@ public fn ipText(address: SocketAddress, out: borrow mut Vector<u8>) -> Result<v
 ```ceesafe
 public interface Incoming {
     async fn next(borrow this) -> Result<PlainStream, NetError>;
+    @effects()
+    fn stop(borrow this) {}
 }
 ```
 
@@ -920,13 +922,23 @@ public fn port(borrow this) -> Result<u16, NetError>
 
 The port it listens on.
 
+### Listener.stopAccepting
+
+```ceesafe
+public fn stopAccepting(borrow this) -> Result<void, NetError>
+```
+
+Stops accepting (CeeSafe ADR 0297, Web ADR 0028): the socket closes now, so the kernel refuses new clients at
+once; an `accept` waiting or called after it is `Err(Closed)`. A second stop does nothing. `Unsupported` where
+the runtime has no such stop (Windows, the interpreter), and the listener is left as it was.
+
 ### Listener.accept
 
 ```ceesafe
 public async fn accept(borrow this) -> Result<PlainStream, NetError>
 ```
 
-The next connection; the task waits until one arrives.
+The next connection; the task waits until one arrives. `Err(Closed)` once `stopAccepting` has run.
 
 ### Listener.next
 

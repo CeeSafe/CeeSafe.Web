@@ -12,11 +12,25 @@ import web_core;
 public interface Incoming {
     /// The next connection. `Err(Closed)` when the source has ended (no more will come).
     async fn next(borrow this) -> Result<PlainStream, NetError>;
+
+    /// Takes no more connections (Web ADR 0028): a listener closes its socket, so the kernel refuses new clients at
+    /// once instead of holding them in its backlog; a `next` waiting or called after it is `Err(Closed)`. A drain
+    /// calls it as it starts. Best effort: by default it does nothing, and a source that cannot stop goes on as
+    /// before, its workers no longer asking it for connections. It must not block: a drain's task calls it.
+    @effects()
+    fn stop(borrow this) {}
 }
 
 impl Incoming for Listener {
     async fn next(borrow this) -> Result<PlainStream, NetError> {
         return await this.accept();
+    }
+
+    fn stop(borrow this) {
+        match (this.stopAccepting()) {
+            Ok() => {}
+            Err(_) => {} // the runtime has no stop (Windows, the interpreter): the drain goes on as before
+        }
     }
 }
 
@@ -66,6 +80,11 @@ impl Incoming for MockIncoming {
             Ok(null) => { return Err(NetError.Closed); }
             Err(e) => { return Err(NetErrors.fromAsync(e)); }
         }
+    }
+
+    /// Closes the queue, as `close` does: what was queued is still taken, then `Closed`.
+    fn stop(borrow this) {
+        this.queue.close();
     }
 }
 
@@ -274,6 +293,8 @@ public struct ConnectionServer {
             },
             async () => {
                 await drain.wait()?;
+                // Web ADR 0028: new clients are refused from now on, not left in the backlog for the grace.
+                incoming.stop();
                 match (await Timer.sleep(limits.graceMs)) {
                     Ok() => { return Ok(true); }
                     Err(e) => { return Err(NetErrors.fromAsync(e)); }
@@ -331,6 +352,8 @@ public struct ConnectionServer {
             },
             async () => {
                 await drain.wait()?;
+                // Web ADR 0028: new clients are refused from now on, not left in the backlog for the grace.
+                incoming.stop();
                 match (await Timer.sleep(limits.graceMs)) {
                     Ok() => { return Ok(true); }
                     Err(e) => { return Err(NetErrors.fromAsync(e)); }

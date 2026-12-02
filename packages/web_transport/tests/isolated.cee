@@ -364,3 +364,45 @@ fn isolated_trap_over_tcp() -> Result<void, TestFailure> {
     }
     return Ok();
 }
+
+/// `drainRefusesOverTcpChecks` (`tests/server.cee`, Web ADR 0028) through `runIsolated`: during the drain a new client
+/// is refused at once, and the request in flight is answered and counted as served.
+async fn isolatedDrainRefusesOverTcpChecks() -> Result<void, TestFailure> {
+    let stops = stopsWork();
+    let listener = net(Listener.bind("127.0.0.1", 0))?;
+    let port = net(listener.port())?;
+    let drain = net(Drain.create())?;
+    let h = arcOf(LateEchoHandler { ms: 500 })?;
+    let a = plainAcceptor()?;
+    let l = limitsOf(2);
+    var r = emptyReport();
+    var refused = false;
+    var answered = false;
+    netDone(await Async.scope(NetError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            r = await ConnectionServer.runIsolated(listener, a.clone(), h.clone(), l, drain)?;
+            return Ok();
+        });
+        s.spawn(async () => await drainWithRequestInFlight(port, drain, mut refused, mut answered));
+    }))?;
+    if (stops) {
+        Check.isTrue(refused, "a client during the isolated drain is refused within a second")?;
+    }
+    Check.isTrue(answered, "the request in flight is answered")?;
+    Check.isTrue(
+        r.accepted == 1 && r.served == 1 && !r.forced,
+        "the isolated drain served the one connection in flight",
+    )?;
+    return Ok();
+}
+
+@test
+fn isolated_drain_refuses_new_connections() -> Result<void, TestFailure> {
+    let before = openDescriptors();
+    match (Async.run(isolatedDrainRefusesOverTcpChecks())) {
+        Ok() => {}
+        Err(failure) => { return Err(failure); }
+    }
+    Check.isTrue(descriptorsBackTo(before), "descriptors back to the baseline")?;
+    return Ok();
+}
