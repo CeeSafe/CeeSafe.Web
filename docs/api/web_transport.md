@@ -668,6 +668,14 @@ No more connections: once the queue is empty, `next` returns `Err(Closed)`.
 async fn next(borrow this) -> Result<PlainStream, NetError>
 ```
 
+### MockIncoming.stop
+
+```ceesafe
+fn stop(borrow this)
+```
+
+Closes the queue, as `close` does: what was queued is still taken, then `Closed`.
+
 Implements `Incoming`.
 
 ## struct ServerReport
@@ -945,5 +953,14 @@ The next connection; the task waits until one arrives. `Err(Closed)` once `stopA
 ```ceesafe
 async fn next(borrow this) -> Result<PlainStream, NetError>
 ```
+
+### Listener.stop
+
+```ceesafe
+fn stop(borrow this)
+```
+
+Stops accepting (`AsyncTcpListener.stopAccepting`, CeeSafe ADR 0297): new connections are refused at once. Where
+the runtime has no stop (Windows, the interpreter), it does nothing.
 
 Implements `Incoming`.

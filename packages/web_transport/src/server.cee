@@ -26,6 +26,8 @@ impl Incoming for Listener {
         return await this.accept();
     }
 
+    /// Stops accepting (`AsyncTcpListener.stopAccepting`, CeeSafe ADR 0297): new connections are refused at once. Where
+    /// the runtime has no stop (Windows, the interpreter), it does nothing.
     fn stop(borrow this) {
         match (this.stopAccepting()) {
             Ok() => {}
