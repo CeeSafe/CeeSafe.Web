@@ -31,6 +31,8 @@ both `ConnectionServer.run` and `runIsolated`; tests in `tests/server.cee` and `
   - A connection an `accept` returned in the turn the drain starts is still served (Web ADR 0021): the stop closes
     only what the kernel had not yet handed over. Those it had completed but not handed over are reset.
   - A worker whose `accept` the stop ends gets `Closed`, which it already treats as the source's end.
+  - A listener a drain has stopped cannot serve another run: every `accept` on it is `Closed` until it is dropped;
+    bind a new one.
 
 ## 3. Options weighed
 
@@ -61,3 +63,5 @@ both `ConnectionServer.run` and `runIsolated`; tests in `tests/server.cee` and `
   `api_check.py`: `docs/api/web_transport.md` updated by hand for this change only, since main's pages already differ
   from what 0.95.43's `ceesafec doc` writes (it lists impl methods).
 - On Linux the same mechanism was run in CeeSafe's own test (CeeSafe ADR 0297 §5), not this package's tests.
+- After CeeSafe's review fixes (`25857f01`): `run_tests.py` again 26 runs passed, 0 failed, 2 skipped; `check_layers.py`
+  ok.
