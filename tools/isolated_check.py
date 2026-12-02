@@ -8,8 +8,8 @@ usage: python3 tools/isolated_check.py [--port 18710] [--traps 200]   (after `ce
 With CW_ISOLATED=1 the example serves each connection in an isolated task. The check traps on a keep-alive
 connection while another keep-alive connection stays open, then traps `--traps` times more, and checks that every
 other request is answered, that each trap's peer saw its connection end, that the process printed one "ended alone"
-line a trap, and that its descriptors grew by about one a trap (the crashed connections' sockets are leaked, CeeSafe
-ADR 0175 §2.4). Then `/stop` drains it.
+line a trap, and that its descriptors did not grow: a crashed connection's socket is closed (Web ADR 0025, CeeSafe
+ADR 0289's `closeCrashed`; before them it leaked, CeeSafe ADR 0175 §2.4). Then `/stop` drains it.
 
 With CW_ISOLATE_REQUESTS=1 (`web_http1.serveIsolated`) each request runs in an isolated task of its own: on one
 keep-alive connection a trap is answered 500 with no content, then `--traps` more on the same connection, each answered
@@ -119,7 +119,7 @@ try:
     after = descriptors(p.pid)
     if before is not None and after is not None:
         grew = after - before
-        expect(f"descriptors grew by about one a trap ({grew} for {a.traps})", a.traps - 5 <= grew <= a.traps + 5)
+        expect(f"no descriptor leaked ({grew} for {a.traps} traps, Web ADR 0025)", abs(grew) <= 5)
 
     stop = http.client.HTTPConnection("127.0.0.1", a.port, timeout=3)
     ask(stop, "/stop")
