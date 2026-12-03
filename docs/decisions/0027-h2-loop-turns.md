@@ -163,3 +163,42 @@ In httpserver's benchmark against Rust's servers, Hyper, Axum and Actix Web answ
 responses a second at 16 and 128 connections: the gap is narrower, not closed. What is left per request is the
 stream's task itself (its spawn, isolation and resumes) and the turns that remain; §3 A (a CeeSafe wait on several
 channels) and §3 B (a reader task) are the next steps, to be weighed with a profile taken after this.
+
+## 7. The profile after it, and messages kept small (2026-12-04)
+
+The profile §6 called for, taken on the Xeon with httpserver's bench at CeeSafe.Web c19fd78, built with the released
+ceesafec 0.95.48, one worker on one CPU, h2load on two others, 16 connections, h2c `/small` (`perf` and uprobes):
+
+- **The rate:** httpserver 39 231 to 40 147 a second, Hyper 65 565 to 67 319. A request costs httpserver 25.5 µs of
+  CPU, 10.4 of it in the kernel and 15.1 in user space; Hyper 15.3 µs, 9.9 and 5.4. The kernel's share is level; the
+  difference is user space, 9.7 µs a request (22 µs before this ADR, §1).
+- **Counted a request:** 16 isolated resumes and 29 stack switches (`cee_slice_switch`), 24 reads of the clock, 9
+  async frames started, 8.6 budget retains, 7 to 8 allocations, 6 channel receives; 0.66 reads and 0.66 sends.
+- **Isolation, polls and the slice:** the slice off (`CW_RUN_SLICE_MS=0`) gives 10 % more, the streams in plain tasks
+  (`CW_ISOLATED=0`) 16 %, a build without polls 16 %, all three 19 % (46 800 to 47 000 a second). Even then user
+  space is 12.2 µs a request against Hyper's 5.4.
+- **Values moved whole:** most of `run`'s own time was `rep movsq` and `rep stos` of 560, 568 and 272 bytes. `Outgoing`
+  was 264 bytes and `Wake` 272, because `Done` carried the stream's `StreamKit` (248 bytes) inline, and every message is
+  moved through the channel, `Result`, `Raced`, `woke`'s push and its `remove(0)`.
+
+**Changed:** `Done` carries a `Box<StreamKit>`, and the connection keeps its kits boxed (`makeKit`): `Outgoing` is 104 bytes and `Wake` 112, so a kit's box is
+made once and goes back and forth with it; `kitBytes` counts the box too (`KIT_BOX_BYTES`). No allocation is added to
+a request. `web_http2`'s 65 tests pass unchanged.
+
+Measured (the builds alternated, two runs each), responses a second, h2c:
+
+| | Before | Kit boxed |
+|---|---:|---:|
+| One CPU, 16 connections, `/small` | 40 395, 40 533 | **44 539, 44 734** |
+| One CPU, 16 connections, `/4k` | 37 146, 37 225 | **40 813, 41 144** |
+| One CPU, 16 connections, `/json` | 37 861, 38 389 | **41 586, 41 722** |
+| Four workers, 16 connections, `/small` | 83 265, 91 665 | **97 410, 98 326** |
+| Four workers, 128 connections, `/small` | 96 905, 97 474 | **106 256, 107 416** |
+| Four workers, 128 connections, `/json` | 91 541, 91 654 | **100 443, 101 312** |
+
+Hyper on the same four CPUs: 125 727 and 143 728 for `/small` at 16 and 128 connections, from 1.37 and 1.47 times
+httpserver's rate to 1.28 and 1.34.
+
+What is left in user space is spread thin: the serving loop's own code, which still zeroes temporaries of 112 to 600
+bytes on each resume (ceesafec's code for an async function's locals), races and cancel scopes, channels, allocation,
+HPACK, and the clock read on each isolated resume (CeeSafe ADR 0193). §3 A and §3 B remain the options for the turns.
