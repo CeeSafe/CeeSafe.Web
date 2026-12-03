@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  CEESAFE_VERSION: v0.95.46 # main's minimum from 2026-12-02 (docs/toolchain.md: Web ADR 0028)
+  CEESAFE_VERSION: v0.95.48 # main's minimum from 2026-12-03 (docs/toolchain.md: QUIC's datagrams on Windows)
 
 jobs:
   test:
