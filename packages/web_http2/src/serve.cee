@@ -27,7 +27,7 @@ enum Outgoing {
     /// windows allow, the rest held on the stream's link, with no credit asked for.
     Respond(u32, HeaderBlock, Vector<u8>, bool),
     /// The stream's task is done: its kit back, for the next stream.
-    Done(u32, StreamKit),
+    Done(u32, Box<StreamKit>),
     /// A stream's task trapped and ended alone (CeeSafe ADR 0175), forwarded from the crashes' channel so it comes
     /// after what the stream posted before it trapped (Web ADR 0027 §2.1, Web ADR 0017 §2.6).
     Crashed(TaskCrash),
@@ -53,9 +53,12 @@ const RESPONSE_HEAD_BYTES: usize = 4096;
 /// The bytes of `kit`'s buffers, as their capacities: what a stream task that crashes keeps of it, which the
 /// connection allocated, so the task's own budget does not count it unless told (`Isolation.given`, CeeSafe ADR 0290).
 fn kitBytes(kit: borrow StreamKit) -> u64 =>
-    (kit.carry.capacity() + kit.out.capacity() + kit.pending.capacity() + RESPONSE_HEAD_BYTES) as u64;
+    (kit.carry.capacity() + kit.out.capacity() + kit.pending.capacity() + RESPONSE_HEAD_BYTES + KIT_BOX_BYTES) as u64;
 
-fn makeKit(limits: Limits) -> Result<StreamKit, NetError> {
+/// The kit's own box, about a `StreamKit`'s size on a 64-bit target (248 bytes), for `kitBytes`.
+const KIT_BOX_BYTES: usize = 256;
+
+fn makeKit(limits: Limits) -> Result<Box<StreamKit>, NetError> {
     let carry = match (OwnedBuffer.create(16)) {
         Ok(b) => b,
         Err(_) => { return Err(NetError.OutOfMemory); },
@@ -72,7 +75,14 @@ fn makeKit(limits: Limits) -> Result<StreamKit, NetError> {
         Ok(h) => h,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };
-    return Ok(StreamKit { fields: HeaderBlock.create(), carry: carry, out: out, pending: pending, response: response });
+    // Boxed, so a stream's messages (`Outgoing.Done`) and the loop's `Wake` stay small: every message is moved through
+    // the channel, the race and the loop's vector, and a kit inline made each one 264 bytes.
+    return match (Box.create(
+        StreamKit { fields: HeaderBlock.create(), carry: carry, out: out, pending: pending, response: response },
+    )) {
+        Ok(k) => Ok(k),
+        Err(_) => Err(NetError.OutOfMemory),
+    };
 }
 
 /// A kit as a new stream needs it: everything empty, the capacity kept.
@@ -209,7 +219,7 @@ async fn run(
     var head = HeaderBlock.create();
     var woke = Vector<Wake>.create(); // what a turn's wait took, kept across turns (Web ADR 0027 §2.1)
     var data = Vector<u8>.create();
-    var kits = Vector<StreamKit>.create();
+    var kits = Vector<Box<StreamKit>>.create();
     var total: i64 = 0; // credit granted and not yet used, across streams
     var lastActive = Timer.now();
     var leaving = false;
@@ -371,7 +381,7 @@ fn startStream(
     engine: borrow mut H2Connection,
     links: borrow mut IdMap<Link>,
     outgoing: borrow Channel<Outgoing>,
-    kits: borrow mut Vector<StreamKit>,
+    kits: borrow mut Vector<Box<StreamKit>>,
     id: u32,
     head: HeaderBlock,
     hasBody: bool,
@@ -466,7 +476,7 @@ async fn handle(
     engine: borrow mut H2Connection,
     links: borrow mut IdMap<Link>,
     outgoing: borrow Channel<Outgoing>,
-    kits: borrow mut Vector<StreamKit>,
+    kits: borrow mut Vector<Box<StreamKit>>,
     m: Outgoing,
     total: borrow mut i64,
 ) -> Result<void, NetError> {
@@ -1072,7 +1082,7 @@ async fn streamTask(
     replies: borrow Channel<u32>,
     reset: borrow Channel<u8>,
     limits: Limits,
-    given: StreamKit,
+    given: Box<StreamKit>,
 ) -> Result<void, NetError> {
     var kit = given;
     let r: Result<Raced<u8>, NetError> = await Async.race(
