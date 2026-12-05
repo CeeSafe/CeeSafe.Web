@@ -375,6 +375,61 @@ async fn a_flush_sends_what_is_gathered() -> Result<void, TestFailure> {
     return Check.equalU64(58 + 6 + 32768 + 2, s.writes[0] as u64);
 }
 
+/// Web ADR 0030: shared pieces are kept, uncopied, up to `keptBytes` (1 MiB) and sent in one send. 64 pieces of 16 KiB
+/// go out as one chunk of 1 MiB (0x100000) with the head in one send, the last chunk after it; with a declared length,
+/// one send in all. With `keptBytes` 0, each piece is sent at once. HEAD sends the head alone.
+@test
+async fn shared_pieces_go_in_one_send() -> Result<void, TestFailure> {
+    let body = gatheredBody(64)?;
+    let all = body.view();
+    var chunked = Vector<u8>.create();
+    Check.isTrue(pushText(mut chunked, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ntransfer-encoding: chunked\r\n\r\n100000\r\n") &&
+        pushBytes(mut chunked, all) && pushText(mut chunked, "\r\n0\r\n\r\n"), "e")?;
+    let s = await run("GET /shared HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    Check.equalBytes(chunked.view(), s.output.view())?;
+    Check.equalU64(2, s.writes.length as u64)?; // the head and the whole chunk, then the last chunk
+    var known = Vector<u8>.create();
+    Check.isTrue(pushText(mut known, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 1048576\r\n\r\n") &&
+        pushBytes(mut known, all), "e")?;
+    let k = await run("GET /sharedknown HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    Check.equalBytes(known.view(), k.output.view())?;
+    Check.equalU64(1, k.writes.length as u64)?;
+    var off = quiet();
+    off.keptBytes = 0;
+    let o = await run("GET /sharedknown HTTP/1.1\r\nHost: x\r\n\r\n", 4096, off)?;
+    Check.equalBytes(known.view(), o.output.view())?;
+    Check.equalU64(64, o.writes.length as u64)?;
+    var headed = Vector<u8>.create();
+    Check.isTrue(pushText(mut headed, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 1048576\r\n\r\n"), "e")?;
+    echoed("/a", "", mut headed)?;
+    let h = await run("HEAD /sharedknown HTTP/1.1\r\nHost: x\r\n\r\nGET /a HTTP/1.1\r\nHost: x\r\n\r\n", 4096,
+        quiet())?;
+    return Check.equalBytes(headed.view(), h.output.view());
+}
+
+/// Web ADR 0030: copied and shared writes keep their order. "ab", two pieces, "cd", a piece: a copied write after
+/// kept pieces sends them first, with "ab" (one chunk of 0x8002), and the end sends "cd" with the last piece (0x4002).
+/// `flush` sends what is kept: two pieces, a flush, two more are two chunks of 32 KiB.
+@test
+async fn shared_and_copied_writes_keep_their_order() -> Result<void, TestFailure> {
+    let one = gatheredBody(1)?;
+    let two = gatheredBody(2)?;
+    var mixed = Vector<u8>.create();
+    Check.isTrue(pushText(mut mixed, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ntransfer-encoding: chunked\r\n\r\n8002\r\nab") &&
+        pushBytes(mut mixed, two.view()) && pushText(mut mixed, "\r\n4002\r\ncd") && pushBytes(mut mixed, one.view()) &&
+        pushText(mut mixed, "\r\n0\r\n\r\n"), "e")?;
+    let m = await run("GET /sharedmixed HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    Check.equalBytes(mixed.view(), m.output.view())?;
+    var flushed = Vector<u8>.create();
+    Check.isTrue(pushText(mut flushed, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ntransfer-encoding: chunked\r\n\r\n8000\r\n") &&
+        pushBytes(mut flushed, two.view()) && pushText(mut flushed, "\r\n8000\r\n") &&
+        pushBytes(mut flushed, two.view()) && pushText(mut flushed, "\r\n0\r\n\r\n"), "e")?;
+    let f = await run("GET /sharedflush HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    Check.equalBytes(flushed.view(), f.output.view())?;
+    // The first send is the head (58 bytes) and the first chunk (its size line, 32 KiB, CRLF), at the flush.
+    return Check.equalU64(58 + 6 + 32768 + 2, f.writes[0] as u64);
+}
+
 /// With the default limits every response carries `Date` (RFC 9110 §6.6.1) right after the status line: an
 /// IMF-fixdate of a second of the wall clock while the requests were served. The rejection carries it too.
 @test

@@ -140,6 +140,30 @@ async fn write_all_vectored_at_every_step() -> Result<void, TestFailure> {
     return Ok();
 }
 
+/// Web ADR 0030 §2.3: `writeList`'s default sends at most eight parts a step through `writeVectored`, from `skip`, past
+/// empty parts; `writeAllList` completes it at every partial-step size. 20 parts (every third empty), 26 bytes.
+@test
+async fn write_all_list_by_the_default_at_every_step() -> Result<void, TestFailure> {
+    let text = "abcdefghijklmnopqrstuvwxyz";
+    let all = text.bytes();
+    var list = IoList.create();
+    var at: usize = 0;
+    for (k in 0..20) {
+        let n: usize = if (k % 3 == 2) 0 else if (k % 2 == 0) 1 else 2;
+        let end = if (at + n > all.length) all.length else at + n;
+        alloc(list.push(all[at..end]))?;
+        at = end;
+    }
+    alloc(list.push(all[at..all.length]))?;
+    Check.equalU64(26, list.totalLength() as u64)?;
+    for (step in 1..all.length + 2) {
+        var s = alloc(script("", 1, truncate<usize>(step), false))?;
+        netVoid(await Transports.writeAllList(mut s, borrow list))?;
+        Check.equalBytes(all, s.out.view())?;
+    }
+    return Ok();
+}
+
 @test
 async fn a_step_writing_nothing_is_closed() -> Result<void, TestFailure> {
     var s = alloc(script("", 1, 0, false))?;

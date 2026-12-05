@@ -68,6 +68,33 @@ impl Transport for Script {
         }
     }
 
+    /// Every part after `skip` in one write, as a stream's `sendmsg` (Web ADR 0030).
+    async fn writeList(borrow mut this, parts: borrow IoList, skip: usize) -> Result<usize, NetError> {
+        var left = skip;
+        var total: usize = 0;
+        var i: u32 = 0;
+        while (i < parts.count()) {
+            let p = parts.part(i);
+            i += 1;
+            if (left >= p.length) {
+                left -= p.length;
+                continue;
+            }
+            for (b in p[left..p.length]) {
+                match (this.output.push(b)) {
+                    Ok() => {}
+                    Err(_) => { return Err(NetError.OutOfMemory); }
+                }
+            }
+            total += p.length - left;
+            left = 0;
+        }
+        match (this.writes.push(total)) {
+            Ok() => { return Ok(total); }
+            Err(_) => { return Err(NetError.OutOfMemory); }
+        }
+    }
+
     async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError> =>
         await Transports.copyFile(this, file, offset, length);
 
@@ -233,6 +260,37 @@ impl Application for App {
             for (k in 0..count) {
                 await exchange.write(piece[..])?;
                 if (k == 1 && Ascii.equals(p, "/gatheredflush")) {
+                    await exchange.flush()?;
+                }
+            }
+            return Ok();
+        }
+        // Web ADR 0030: one 16 KiB piece (byte i is 'a' + i % 26) shared 64 times, with no length or one declared;
+        // two, a flush, two more; or copied and shared writes interleaved.
+        if (Ascii.equals(p, "/shared") || Ascii.equals(p, "/sharedknown") || Ascii.equals(p, "/sharedflush") ||
+            Ascii.equals(p, "/sharedmixed")) {
+            if (Ascii.equals(p, "/sharedknown")) {
+                exchange.setContentLength(1048576);
+            }
+            var bytes = Vector<u8>.create();
+            for (i in 0..16384) {
+                grownTest(bytes.push(truncate<u8>(97 + i % 26)))?;
+            }
+            let piece = match (Arc.create(bytes)) {
+                Ok(a) => a,
+                Err(_) => { return Err(HandlerError.Internal); },
+            };
+            if (Ascii.equals(p, "/sharedmixed")) {
+                await exchange.write("ab".bytes())?;
+                await exchange.writeShared(piece.clone())?;
+                await exchange.writeShared(piece.clone())?;
+                await exchange.write("cd".bytes())?;
+                return await exchange.writeShared(piece.clone());
+            }
+            let count: usize = if (Ascii.equals(p, "/sharedflush")) 4 else 64;
+            for (k in 0..count) {
+                await exchange.writeShared(piece.clone())?;
+                if (k == 1 && Ascii.equals(p, "/sharedflush")) {
                     await exchange.flush()?;
                 }
             }

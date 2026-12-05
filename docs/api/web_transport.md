@@ -343,6 +343,12 @@ async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError>
 async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>
 ```
 
+### PlainStream.writeList
+
+```ceesafe
+async fn writeList(borrow mut this, parts: borrow IoList, skip: usize) -> Result<usize, NetError>
+```
+
 ### PlainStream.sendFile
 
 ```ceesafe
@@ -834,6 +840,15 @@ async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, 
 ```
 
 One `sendmsg`-style step (lib/std `AsyncTcpStream.writeVectored`, ADR 0045 §3.2), poisoning on failure.
+
+### TcpTransport.writeList
+
+```ceesafe
+async fn writeList(borrow mut this, parts: borrow IoList, skip: usize) -> Result<usize, NetError>
+```
+
+One `sendmsg` of every part after `skip`, up to the system's `IOV_MAX` (lib/std `AsyncTcpStream.writeList`,
+CeeSafe ADR 0314; Web ADR 0030 §2.3), poisoning on failure.
 
 ### TcpTransport.sendFile
 

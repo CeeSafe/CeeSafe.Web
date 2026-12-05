@@ -32,6 +32,36 @@ public interface Transport {
     /// given), possibly fewer than all. Poisoning is as for `write`.
     async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>;
 
+    /// One vectored step from `parts` (lib/std's `IoList`, CeeSafe ADR 0314) after its first `skip` bytes: as
+    /// `writeVectored`, at least 1 byte if any are left, possibly fewer than all (Web ADR 0030 §2.3). This default
+    /// sends at most eight parts through `writeVectored`; a stream that can send every part at once overrides it.
+    async fn writeList(borrow mut this, parts: borrow IoList, skip: usize) -> Result<usize, NetError> {
+        let count = parts.count();
+        var left = skip;
+        var i: u32 = 0;
+        while (i < count && left >= parts.part(i).length) {
+            left -= parts.part(i).length;
+            i += 1;
+        }
+        if (i == count) {
+            return Ok(0);
+        }
+        let first = parts.part(i);
+        var step = IoParts.of(first[left..first.length]);
+        i += 1;
+        while (i < count) {
+            let part = parts.part(i);
+            if (part.length > 0) {
+                match (step.then(part)) {
+                    Some(p) => { step = p; }
+                    null => { break; }
+                }
+            }
+            i += 1;
+        }
+        return await this.writeVectored(borrow step);
+    }
+
     /// Ends this side's writing (TCP FIN; TLS close_notify, then FIN). Reading still works.
     async fn shutdownWrite(borrow mut this) -> Result<void, NetError>;
 
@@ -143,6 +173,41 @@ public struct Transports {
         }
         return await Async.deadline(deadline.instant(), NetError.TimedOut, async () =>
             await Transports.writeAllVectored(t, parts));
+    }
+
+    /// Writes every byte of `parts` (lib/std's `IoList`, CeeSafe ADR 0314), looping over `writeList`'s partial steps
+    /// (Web ADR 0030 §2.3).
+    public async fn writeAllList(t: borrow mut dyn Transport, parts: borrow IoList) -> Result<void, NetError> {
+        let total = parts.totalLength();
+        var sent: usize = 0;
+        while (sent < total) {
+            let wrote = await t.writeList(parts, sent)?;
+            if (wrote == 0) {
+                return Err(NetError.Closed); // a step that writes nothing would loop for ever
+            }
+            if (wrote > total - sent) {
+                return Err(NetError.LimitExceeded); // the transport broke its contract
+            }
+            sent += wrote;
+        }
+        return Ok();
+    }
+
+    /// Writes every byte of `parts` as `writeAllList`, bounded by `deadline`: `Err(TimedOut)` once it passes, and the
+    /// transport is then poisoned (§3.4).
+    public async fn writeAllListWithin(
+        t: borrow mut dyn Transport,
+        parts: borrow IoList,
+        deadline: Deadline,
+    ) -> Result<void, NetError> {
+        if (deadline.isNever()) {
+            return await Transports.writeAllList(t, parts);
+        }
+        if (deadline.isExpired()) {
+            return Err(NetError.TimedOut);
+        }
+        return await Async.deadline(deadline.instant(), NetError.TimedOut, async () =>
+            await Transports.writeAllList(t, parts));
     }
 
     /// Reads as `read`, bounded by `deadline` (CeeSafe's `Async.deadline`, ADR 0046): `Err(TimedOut)` once it passes.

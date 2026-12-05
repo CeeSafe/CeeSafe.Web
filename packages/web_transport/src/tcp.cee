@@ -114,6 +114,21 @@ impl Transport for TcpTransport {
         }
     }
 
+    /// One `sendmsg` of every part after `skip`, up to the system's `IOV_MAX` (lib/std `AsyncTcpStream.writeList`,
+    /// CeeSafe ADR 0314; Web ADR 0030 §2.3), poisoning on failure.
+    async fn writeList(borrow mut this, parts: borrow IoList, skip: usize) -> Result<usize, NetError> {
+        if (this.poisoned || this.shut) {
+            return Err(NetError.Closed);
+        }
+        match (await this.stream.writeList(parts, skip)) {
+            Ok(n) => { return Ok(n); }
+            Err(e) => {
+                this.poisoned = true;
+                return Err(NetErrors.fromAsync(e));
+            }
+        }
+    }
+
     /// lib/std's `sendFileAll` (CeeSafe ADR 0051): `sendfile` or `TransmitFile`, nothing copied, or its bounded copy
     /// where the kernel refuses. Poisons on failure, as `write`.
     async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError> {
