@@ -19,30 +19,46 @@ env:
 
 jobs:
   test:
-    name: ${{ matrix.os }}${{ matrix.reactor && format(' ({0})', matrix.reactor) || '' }}
+    name: ${{ matrix.os }}${{ matrix.reactor && format(' ({0})', matrix.reactor) || '' }}${{ matrix.sweep && format(' ({0} sweep)', matrix.sweep) || '' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        # Each OS with sanitizers has three jobs that run at once: the tests (native and interpreted), the allocation
+        # sweep (after the plain ASan and UBSan run) and the cancellation sweep. One after another they took 2 h 15 on
+        # ubuntu-24.04 (pull request #69); each job also runs one package per CPU (run_tests.py --jobs 0).
         include:
           - os: macos-15 # macos-14 is no longer offered (2026-11-06)
-            sanitize: true
+          - os: macos-15
+            sweep: alloc
+          - os: macos-15
+            sweep: cancel
           # Linux runs on 26.04 (OpenSSL 3.5.5), which web_quic and web_http3 need (Web ADR 0014 §3.3, the owner's
           # answer 5): its sweeps, and every test with io_uring. 24.04 (OpenSSL 3.0.13) keeps web_tls's 3.0 minimum
           # tested, sweeps included, without the two QUIC packages. (22.04's OpenSSL 3.0.2 leaked its own global state
           # when an allocation failed, Web ADR 0002 amendment 5.8, so the 3.0 sweeps were already on 24.04.)
           # Its sweeps link OpenSSL 3.5.9, built from source: 3.5.5's SSL_CTX_add_session mishandled a failed
           # allocation (openssl/openssl#28632, fixed in 3.5.6), and SSL_CTX_free then never ended, growing until the
-          # runner was shut down (docs/milestones/M10.md, "CI's Linux sanitizer job"). Its other steps keep 3.5.5.
+          # runner was shut down (docs/milestones/M10.md, "CI's Linux sanitizer job"). Its other jobs keep 3.5.5.
           - os: ubuntu-26.04
-            sanitize: true
+          - os: ubuntu-26.04
+            sweep: alloc
+            openssl_source: 3.5.9
+            openssl_sha256: 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
+          - os: ubuntu-26.04
+            sweep: cancel
             openssl_source: 3.5.9
             openssl_sha256: 603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a
           - os: ubuntu-26.04
             reactor: uring
             env_name: CEESAFE_REACTOR_URING
           - os: ubuntu-24.04
-            sanitize: true
+            exclude: web_quic,web_http3
+          - os: ubuntu-24.04
+            sweep: alloc
+            exclude: web_quic,web_http3
+          - os: ubuntu-24.04
+            sweep: cancel
             exclude: web_quic,web_http3
           - os: windows-2022
           - os: windows-2022
@@ -123,18 +139,22 @@ jobs:
         run: echo "${{ matrix.env_name }}=1" >> "$GITHUB_ENV"
 
       - name: Layering
+        if: ${{ !matrix.sweep }}
         shell: bash
         run: python3 tools/check_layers.py
 
       - name: Public API matches docs/api (Web ADR 0015 §4)
+        if: ${{ !matrix.sweep }}
         shell: bash
         run: python3 tools/api_check.py
 
       - name: Android's root list is the extract it names (Web ADR 0018)
+        if: ${{ !matrix.sweep }}
         shell: bash
         run: python3 tools/update_roots.py --check
 
       - name: Check, format and docs of every package
+        if: ${{ !matrix.sweep }}
         shell: bash
         run: |
           set -e
@@ -144,11 +164,13 @@ jobs:
           done
 
       - name: Tests (ceesafec test, native and interpreter, leak check)
+        if: ${{ !matrix.sweep }}
         shell: bash
-        run: python3 tools/run_tests.py --timeout 600 --exclude "${{ matrix.exclude }}" # SHA-1's 1M-byte vector, interpreted
+        run: python3 tools/run_tests.py --jobs 0 --timeout 600 --exclude "${{ matrix.exclude }}" # SHA-1's 1M-byte vector, interpreted
 
-      - name: Tests with ASan and UBSan, allocation-failure and cancellation sweeps
-        if: matrix.sanitize
+      # The allocation job runs the tests with ASan and UBSan, then its sweep; the cancellation job its sweep alone.
+      - name: Tests with ASan and UBSan, and the ${{ matrix.sweep }} sweep
+        if: matrix.sweep
         shell: bash
         run: |
           # Ubuntu 26.04's runner was shut down partway through this step, with no output (M10.md, "Release"):
@@ -161,22 +183,25 @@ jobs:
             export CPATH="$o/include" LIBRARY_PATH="$o/lib" LD_LIBRARY_PATH="$o/lib"
             "$o/bin/openssl" version
           fi
-          python3 tools/run_tests.py --no-interp --sanitize --alloc-sweep --cancel-sweep --exclude "${{ matrix.exclude }}"
+          if [ "${{ matrix.sweep }}" = alloc ]; then only=--alloc-sweep; else only="--no-native --cancel-sweep"; fi
+          python3 tools/run_tests.py --jobs 0 --no-interp --sanitize $only --exclude "${{ matrix.exclude }}"
 
       - name: Example builds
+        if: ${{ !matrix.sweep }}
         shell: bash
         run: (cd examples/echo && ceesafec fetch && git diff --exit-code -- ceesafe.lock && ceesafec check && ceesafec build -o out/echo)
 
       # Web ADR 0017 §2.2: a request past the program's bound (CeeSafe ADR 0186) is answered 500 like a trap. The bound
       # needs polls; without them the test has nothing to check and passes.
       - name: The bound under isolated requests
+        if: ${{ !matrix.sweep }}
         shell: bash
         run: (cd packages/web_http1 && ceesafec test --cflag -DCEE_POLLS=1 --filter bound)
 
       # Web ADR 0016: a request that traps costs its connection only (examples/http1 with CW_ISOLATED=1). It counts the
       # process's descriptors with /proc or lsof, so not on Windows.
       - name: Isolated connections
-        if: runner.os != 'Windows'
+        if: ${{ !matrix.sweep && runner.os != 'Windows' }}
         shell: bash
         run: |
           (cd examples/http1 && ceesafec fetch && git diff --exit-code -- ceesafe.lock && ceesafec build)
@@ -187,8 +212,16 @@ jobs:
     # inside an Ubuntu job (vmactions/freebsd-vm, pinned to v1.6.0's commit, as CeeSafe's own workflows pin it). The
     # released ceesafec (0.53.0 is the first with a FreeBSD build, CeeSafe ADR 0149), the base system's OpenSSL (3.5 on
     # 15.x, so the QUIC packages run too), and the matrix's steps: a kqueue that is not macOS's under test.
+    # Three VMs at once, as the other systems' jobs: the tests, the allocation sweep, the cancellation sweep.
+    name: freebsd${{ matrix.part != 'tests' && format(' ({0} sweep)', matrix.part) || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tests, alloc, cancel]
+    env:
+      PART: ${{ matrix.part }}
     steps:
       - uses: actions/checkout@v4
       - name: In FreeBSD
@@ -198,9 +231,11 @@ jobs:
           # The default 6 GB, with no swap, let the system kill three packages' interpreter runs (one test process per
           # CPU); the runner has 16 GB.
           mem: 12288
+          # The runner's four CPUs, so run_tests.py runs four packages at once (--jobs 0).
+          cpu: 4
           usesh: true
           copyback: false
-          envs: "CEESAFE_VERSION"
+          envs: "CEESAFE_VERSION PART"
           prepare: |
             pkg install -y python3 perl5 gmake git
           run: |
@@ -212,14 +247,18 @@ jobs:
             fetch -qo - https://ceesafe.github.io/CeeSafe/install.sh | sh
             export PATH="$HOME/.ceesafe/bin:$PATH"
             ceesafec --version
-            python3 tools/check_layers.py
-            python3 tools/api_check.py
-            for p in packages/*/; do
-              (cd "$p" && cp ceesafe.lock /tmp/lock.before && ceesafec fetch && cmp ceesafe.lock /tmp/lock.before && ceesafec check && ceesafec fmt --check && ceesafec doc --missing)
-            done
-            # web_ws in the interpreter too: before 0.57.1 its tests grew past 11.4 GB here and were killed (CeeSafe's
-            # U24, docs/ceesafe-upstream-work.md); 115 MB on macOS since.
-            python3 tools/run_tests.py --timeout 600
+            if [ "$PART" = tests ]; then
+              python3 tools/check_layers.py
+              python3 tools/api_check.py
+              for p in packages/*/; do
+                (cd "$p" && cp ceesafe.lock /tmp/lock.before && ceesafec fetch && cmp ceesafe.lock /tmp/lock.before && ceesafec check && ceesafec fmt --check && ceesafec doc --missing)
+              done
+              # web_ws in the interpreter too: before 0.57.1 its tests grew past 11.4 GB here and were killed (CeeSafe's
+              # U24, docs/ceesafe-upstream-work.md); 115 MB on macOS since.
+              python3 tools/run_tests.py --jobs 0 --timeout 600
+              (cd examples/echo && cp ceesafe.lock /tmp/lock.before && ceesafec fetch && cmp ceesafe.lock /tmp/lock.before && ceesafec check && ceesafec build -o out/echo)
+              exit 0
+            fi
             # The sweeps link OpenSSL 3.5.9, built here, as the Linux sweep job does: with the base system's 3.5.6, a failed
             # allocation left a lock of OpenSSL's decoder cache held, and web_quic's early_data_before_its_initial_is_held
             # then waited for it for ever at allocation 2916 (lldb: OSSL_DECODER_CTX_new_for_pkey in
@@ -235,9 +274,9 @@ jobs:
             # FreeBSD's clang reads CPATH but not LIBRARY_PATH: the libraries are named with -L, and found again at run
             # time by the rpath (without them -lssl took the base system's /usr/lib/libssl.so.35).
             export CPATH="$o/include"
-            python3 tools/run_tests.py --no-interp --sanitize --alloc-sweep --cancel-sweep \
+            if [ "$PART" = alloc ]; then only=--alloc-sweep; else only="--no-native --cancel-sweep"; fi
+            python3 tools/run_tests.py --jobs 0 --no-interp --sanitize $only \
               --cflag="-L$o/lib" --cflag="-Wl,-rpath,$o/lib"
-            (cd examples/echo && cp ceesafe.lock /tmp/lock.before && ceesafec fetch && cmp ceesafe.lock /tmp/lock.before && ceesafec check && ceesafec build -o out/echo)
 
   probes:
     # The design probes and bug repros (tests/probes/README.md): informational, so a changed outcome is visible
