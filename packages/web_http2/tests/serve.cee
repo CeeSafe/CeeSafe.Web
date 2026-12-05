@@ -274,6 +274,27 @@ impl Application for Site {
             }
             return Ok();
         }
+        if (Ascii.equals(p, "/sharedpieces")) {
+            // Web ADR 0030: `/pieces` with each 16 KiB given as a shared piece; over a stream, as `write`.
+            let body = match (patterned(1048576)) {
+                Ok(b) => b,
+                Err(_) => { return Err(HandlerError.Internal); },
+            };
+            exchange.setStatus(Status.ok());
+            for (k in 0..64) {
+                var piece = Vector<u8>.create();
+                match (piece.extend(body.view()[k * 16384..(k + 1) * 16384])) {
+                    Ok() => {}
+                    Err(_) => { return Err(HandlerError.Internal); }
+                }
+                let shared = match (Arc.create(piece)) {
+                    Ok(a) => a,
+                    Err(_) => { return Err(HandlerError.Internal); },
+                };
+                await exchange.writeShared(shared)?;
+            }
+            return Ok();
+        }
         if (Ascii.equals(p, "/sent-trailer")) {
             // Web ADR 0024 §7: a `send` that ended its stream takes no trailer.
             let body = match (patterned(20000)) {

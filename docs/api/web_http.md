@@ -608,6 +608,18 @@ what is gathered. With `gatherBytes` no larger than the buffer, such a write goe
 and 0024 §2.1 had it. An isolated HTTP/1.1 request's (`relayed`) goes through the buffer, so its connection
 frames it as before.
 
+### Exchange.writeShared
+
+```ceesafe
+public async fn writeShared(borrow mut this, piece: Arc<Vector<u8>>) -> Result<void, HandlerError>
+```
+
+Writes `piece` as body, keeping a reference to it rather than copying it (Web ADR 0030). Over HTTP/1.1, for a
+response with content, the exchange keeps the piece and sends the pieces it keeps, after what was written before
+them, in one send without a copy (lib/std's `IoList`) once they reach `limits.keptBytes`, on `flush`, and at the
+response's end. Elsewhere (HTTP/2, HTTP/3, an isolated request's relay, HEAD, 204, 304) it is
+`write(piece.get().view())`. Framing, the declared length and errors are `write`'s.
+
 ### Exchange.sendFile
 
 ```ceesafe
@@ -1098,6 +1110,7 @@ public struct Limits {
     public writeBufferBytes: usize;
     public gatherBytes: usize;
     public streamGatherBytes: usize;
+    public keptBytes: usize;
     public sendDate: bool;
     public isolateRequests: bool;
 }

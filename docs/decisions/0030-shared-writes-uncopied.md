@@ -1,7 +1,8 @@
 # Web ADR 0030 — A streamed response's shared buffers are sent without a copy
 
-**Status:** proposed 2026-12-05. Builds on CeeSafe ADR 0314 (lib/std's `IoList`, a vectored send of any number of
-parts, accepted and implemented the same day, to be released in ceesafec 0.95.54). Amends Web ADR 0026 for buffers
+**Status:** accepted 2026-12-05 (the owner: "I accept Web ADR 0030. Go ahead with your recommendation."): the three
+questions of §5 as recommended. Proposed the same day. Builds on CeeSafe ADR 0314 (lib/std's `IoList`, a vectored send
+of any number of parts, released in ceesafec 0.95.54, now main's minimum). Amends Web ADR 0026 for buffers
 the exchange may keep. Raised by httpserver's HTTP/1.1 `/stream` gap against Hyper (its `docs/rust-aspnet-benchmark.md`,
 2026-12-05: Hyper and Axum answer 1.54 to 1.60 times httpserver's rate at 16 and 128 connections).
 **Scope:** `web_http`'s `Exchange` (one method, and what it keeps), `web_core`'s `Transport` (one method with a
@@ -117,3 +118,24 @@ TLS transport copies into its records anyway). `TcpTransport` and `PlainStream` 
 2. `Limits.keptBytes` 1 MiB by default (§2.2), to be confirmed by the implementation's measurement? Recommended: yes.
 3. HTTP/2, HTTP/3 and isolated requests copy as today (§2.1), each for a later ADR if measured worth it? Recommended:
    yes.
+
+## 6. Implementation (2026-12-05)
+
+Implemented as §2 decided: `Exchange.writeShared`, `Limits.keptBytes` (1 048 576), `Transport.writeList` with its
+default, `TcpTransport`'s and `PlainStream`'s overrides, and `Transports.writeAllList` and `writeAllListWithin`.
+`sendKept` builds the `IoList` from `out` (the head and the chunk's size line), the gathered vector, `pending`, the
+kept pieces and the CRLF, so whatever was written before the pieces goes in the same send. `sendPending` (which
+`flush`, `finish` and `sendFile` call) sends kept pieces first, and a `write` after kept pieces sends them before its
+own bytes. A status of 204 or 304 set after pieces were kept counts them without sending them, as `write` does.
+
+Tests, with ceesafec 0.95.54:
+
+- `web_http1` (44, from 42): `shared_pieces_go_in_one_send`: 64 shared 16 KiB pieces are the head and one 1 MiB
+  chunk in one send, then the last chunk; with a declared length, one send in all; `keptBytes` 0, 64 sends; HEAD, the
+  head alone and the next response after it. `shared_and_copied_writes_keep_their_order`: "ab", two pieces, "cd", a
+  piece give chunks of 0x8002 and 0x4002 in order; a flush after two pieces sends a chunk of 32 KiB, as for gathered
+  writes.
+- `web_core` (29, from 28): `writeAllList` through the default `writeList` at every partial-step size from 1 to 27
+  bytes, over 21 parts with empty ones among them.
+- `web_http2` (67, from 66): `writeShared` on a stream gives `write`'s body in the same 16 DATA frames of 65 536 bytes.
+
