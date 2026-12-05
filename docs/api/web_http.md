@@ -1097,6 +1097,7 @@ public struct Limits {
     public minBodyRateGraceMs: u64;
     public writeBufferBytes: usize;
     public gatherBytes: usize;
+    public streamGatherBytes: usize;
     public sendDate: bool;
     public isolateRequests: bool;
 }

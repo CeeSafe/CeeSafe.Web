@@ -353,14 +353,40 @@ async fn a_held_response_is_dropped_on_reset() -> Result<void, TestFailure> {
     return Check.isTrue(t.ended[3], "the next stream answered and ended");
 }
 
-/// Web ADR 0026: a body streamed in 64 writes of 16 KiB is gathered into payloads of 256 KiB, and arrives whole, in
-/// order, ended by its last DATA frame, over an open window and over a small one opened by WINDOW_UPDATEs.
+/// Web ADR 0026: a body streamed in 64 writes of 16 KiB is gathered (one grant at a time, Web ADR 0029), and arrives
+/// whole, in order, ended by its last DATA frame, over an open window and over a small one opened by WINDOW_UPDATEs.
 @test
 async fn a_streamed_body_is_gathered_whole_and_in_order() -> Result<void, TestFailure> {
     let open = await bodyOf("/pieces", "000400100000", "", "000f0001")?;
     wholeAndInOrder(open, 1048576, "pieces, open window: ended")?;
     let small = await bodyOf("/pieces", "0004000003e8", "000ffc18", "000f0001")?;
     return wholeAndInOrder(small, 1048576, "pieces, small window: ended");
+}
+
+/// Web ADR 0029: over a stream, a body streamed in 64 writes of 16 KiB is gathered one grant (64 KiB) at a time, not
+/// 256 KiB. With the client's frames as large as 1 MiB, each payload goes out as one DATA frame: 16 of 65 536 bytes.
+@test
+async fn a_streamed_body_is_gathered_one_grant_at_a_time() -> Result<void, TestFailure> {
+    let out = await bodyOf("/pieces", "000400100000000500100000", "", "000f0001")?;
+    let expected = grewTo(patterned(1048576))?;
+    let body = dataOf(out, 1)?;
+    Check.equalBytes(expected.view(), body.view())?;
+    let all = out.view();
+    var at: usize = 0;
+    var frames: u64 = 0;
+    var largest: u64 = 0;
+    while (at + 9 <= all.length) {
+        let h = Frames.parseHeader(all[at..]) ?? { return Err(TestFailure.create("a frame")); };
+        if (h.kind == FrameTypes.data() && h.stream == 1 && h.length > 0) {
+            frames += 1;
+            if (h.length as u64 > largest) {
+                largest = h.length as u64;
+            }
+        }
+        at += 9 + h.length as usize;
+    }
+    Check.equalU64(65536, largest)?;
+    return Check.equalU64(16, frames);
 }
 
 @test

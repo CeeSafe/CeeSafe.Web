@@ -263,7 +263,7 @@ impl Application for Site {
             return await exchange.send(Status.ok(), body.view());
         }
         if (Ascii.equals(p, "/pieces")) {
-            // Web ADR 0026: 1 MiB of `patterned` in 64 writes of 16 KiB, gathered into payloads of 256 KiB.
+            // Web ADR 0026: 1 MiB of `patterned` in 64 writes of 16 KiB, gathered one grant (64 KiB) at a time (Web ADR 0029).
             let body = match (patterned(1048576)) {
                 Ok(b) => b,
                 Err(_) => { return Err(HandlerError.Internal); },

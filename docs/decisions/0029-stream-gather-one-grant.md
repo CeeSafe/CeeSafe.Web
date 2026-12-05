@@ -1,6 +1,7 @@
 # Web ADR 0029 — On HTTP/2 and HTTP/3, a streamed response gathers one grant at a time, not 256 KiB
 
-**Status:** proposed 2026-12-05. Amends Web ADR 0026 §2.2 for multiplexed streams; HTTP/1.1 keeps 256 KiB. Raised by
+**Status:** accepted 2026-12-05 (the owner: "I accept ADR 0307 and Web ADR 0029. Go ahead"): both questions of §5 as
+recommended. Proposed the same day. Amends Web ADR 0026 §2.2 for multiplexed streams; HTTP/1.1 keeps 256 KiB. Raised by
 httpserver's handoff task 5: the memory gathering costs (up to 97 MiB at 128 h2c `/stream` connections, from 44).
 **Scope:** `web_http`'s `Limits` (one field) and `Exchange`'s gather on a multiplexed stream. No change to HTTP/1.1, to
 `flush`, `finish` or `send`, or to the serving loop's grant (Web ADR 0024 §6, `GRANT_FRAMES`).
@@ -73,3 +74,25 @@ isolated request's relayed exchange, and the proxy's flush on a short read.
    yes.
 2. HTTP/3 with the same default, measured in the implementation rather than before? Recommended: yes; its streams'
    payloads also cross to the connection whole (Web ADR 0024 §2.4).
+
+## 6. Implementation and measurements (2026-12-05)
+
+Implemented as §2 decided: `Limits.streamGatherBytes` (65 536), and `Exchange.gatherLimit()`, which a multiplexed
+exchange uses in place of `gatherBytes` in `gathers` and `gather`. Differences from §4:
+
+- **Tests:** `web_http2`'s `a_streamed_body_is_gathered_one_grant_at_a_time` (66 tests, from 65): with the client's
+  SETTINGS_MAX_FRAME_SIZE at 1 MiB each payload goes out as one DATA frame, so 1 MiB of 16 KiB writes is 16 frames of
+  65 536 bytes, whole and in order. It fails against the code before (frames of 262 144). `web_http` 25, `web_http1`
+  42 (its four-send test of HTTP/1.1's 256 KiB unchanged) and `web_http3` 15 pass. A `streamGatherBytes` of 0 is
+  not tested apart: it takes `gathers`' existing path for a limit no larger than the buffer.
+- **HTTP/3** is not measured: the benchmark machine's h2load has no HTTP/3. Its streams take the same path.
+
+Measured on `rq` as in §1 (httpserver's bench, ceesafec 0.95.51, one worker on CPU 0), `main` (A) and this change
+(B) interleaved, three rounds, responses a second and peak resident size:
+
+| | A | B |
+|---|---|---|
+| h2c `/stream`, 128 connections | 998, 1 041, 1 038; 71 to 76 MiB | **1 265, 1 248, 1 200; 47 to 51 MiB** |
+| h2c `/stream`, 16 connections | 1 225, 1 238, 1 194; 13.5 to 13.7 MiB | **1 391, 1 375, 1 392; 10.1 to 10.3 MiB** |
+| HTTP/1.1 `/stream`, 16 connections | 2 196, 2 066, 2 096 | 2 100, 2 125, 2 133 (no change) |
+| h2c `/64k`, 16 connections | 19 154, 21 090, 12 703 | 19 468, 21 490, 14 404 (not gathered; its spread is glibc's heap, CeeSafe ADR 0307) |

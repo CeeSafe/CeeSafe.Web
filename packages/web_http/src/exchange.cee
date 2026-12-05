@@ -819,25 +819,30 @@ public struct Exchange<region r> {
     /// HTTP/1.1 request's relay, and a response that has content to send (not HEAD, 204 or 304, whose writes are
     /// counted and not sent).
     fn gathers(borrow this) -> bool =>
-        !this.relayed && this.limits.gatherBytes > this.pending.capacity() &&
+        !this.relayed && this.gatherLimit() > this.pending.capacity() &&
             !Methods.same(this.request.method(), Method.Head) && this.response.status().allowsContent();
 
-    /// Gathers `bytes` (Web ADR 0026 §2.1). Below `gatherBytes` they are copied in and wait. Past it, over HTTP/1.1, what
+    /// How much is gathered: `gatherBytes`, or over a stream `streamGatherBytes` (Web ADR 0029).
+    fn gatherLimit(borrow this) -> usize =>
+        if (this.multiplexed) this.limits.streamGatherBytes else this.limits.gatherBytes;
+
+    /// Gathers `bytes` (Web ADR 0026 §2.1). Below the limit (`gatherLimit`) they are copied in and wait. Past it, over HTTP/1.1, what
     /// is gathered and all of `bytes` go in one vectored send, `bytes` uncopied, and the vector is kept for what
-    /// follows; over a stream, the vector is filled to `gatherBytes` and given to the stream, and the rest gathered
+    /// follows; over a stream, the vector is filled to `streamGatherBytes` and given to the stream, and the rest gathered
     /// anew.
     async fn gather(borrow mut this, bytes: Slice<u8>) -> Result<void, HandlerError> {
+        let limit = this.gatherLimit();
         var at: usize = 0;
         while (at < bytes.length) {
             if (this.gathered.length > 0) {
                 // A second write: the response streams, so the vector takes its full size, once (`reserve` grows only
                 // when it must). A single large write costs only its own size.
-                match (this.gathered.reserve(this.limits.gatherBytes - this.gathered.length)) {
+                match (this.gathered.reserve(limit - this.gathered.length)) {
                     Ok() => {}
                     Err(_) => { return Err(HandlerError.Internal); }
                 }
             }
-            let room = this.limits.gatherBytes - this.gathered.length;
+            let room = limit - this.gathered.length;
             let rest = bytes.length - at;
             // Over a stream, a vector filled exactly waits for more, so the response's last payload can carry its end
             // (Web ADR 0024 §7) rather than an empty DATA frame after it.
