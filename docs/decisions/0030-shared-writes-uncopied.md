@@ -139,3 +139,17 @@ Tests, with ceesafec 0.95.54:
   bytes, over 21 parts with empty ones among them.
 - `web_http2` (67, from 66): `writeShared` on a stream gives `write`'s body in the same 16 DATA frames of 65 536 bytes.
 
+
+Measured on `hanan` as in §1.1 (httpserver's bench built by ceesafec 0.95.54): A is httpserver's `main` (CeeSafe.Web
+`87c0b58`, `/stream` copying its piece with `write`), B is this change with `/stream` writing one shared piece
+(`writeShared(this.piece.clone())`). A and B interleaved, HTTP/1.1 `GET /stream`, responses a second:
+
+| | A | B | Hyper |
+|---|---|---|---:|
+| 1 CPU, 16 connections | 2 455, 2 432, 2 423; 457 to 463 µs of CPU a response | **3 336, 3 330, 3 325; 336 to 337 µs** | 2 963; 379 µs |
+| 1 CPU, 128 connections | 2 152 (519 µs); 2 277 | **3 336 (334 µs); 3 278** | 3 052 (367 µs) |
+| 4 CPUs (0, 1, 6, 7), 16 connections | 5 445, 5 147 | **8 406, 8 614** | 8 237 |
+| peak resident size, 1 CPU, 128 connections | 39.4 MB | **10.8 MB** | |
+
+So `/stream` goes from 0.82 times Hyper's rate to 1.12 on one CPU, and from 0.64 to 1.03 on four. `keptBytes` stays
+at 1 MiB, as §1.2's probe found: the whole response in one send.
