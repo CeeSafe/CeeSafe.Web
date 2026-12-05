@@ -35,6 +35,10 @@ public struct Limits {
     /// bytes and sent together (Web ADR 0026): on HTTP/1.1 one send, on HTTP/2 and HTTP/3 one payload. Sent when full,
     /// on `flush`, or at the response's end. 0, or no more than the write buffer, sends each such write at once.
     public gatherBytes: usize;
+    /// The same over a multiplexed stream (HTTP/2, HTTP/3; Web ADR 0029), in place of `gatherBytes`: 64 KiB, the HTTP/2
+    /// serving loop's grant of four frames at the default frame size, so a payload goes out in the turn that grants
+    /// it. 0, or no more than the write buffer, sends each such write at once.
+    public streamGatherBytes: usize;
     /// Sends the `Date` field (RFC 9110 §6.6.1); off only for tests that compare bytes.
     public sendDate: bool;
     /// HTTP/1.1: each request's handler runs in its own isolated task (Web ADR 0017), so a trap is answered 500 and the
@@ -61,6 +65,7 @@ public struct Limits {
         minBodyRateGraceMs: 5000,
         writeBufferBytes: 16384,
         gatherBytes: 262144,
+        streamGatherBytes: 65536,
         sendDate: true,
         isolateRequests: false,
     };
