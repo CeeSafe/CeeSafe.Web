@@ -508,8 +508,8 @@ async fn fuzz() -> Result<bool, NetError> {
             Ok(true) => {
                 let first = parseHead(bytes, s.start(), s.end(), limits);
                 let second = parseHead(bytes, s.start(), s.end(), limits);
-                let same = match (first) {
-                    Ok(a) => match (second) {
+                let same = match (borrow first) {
+                    Ok(a) => match (borrow second) {
                         Ok(b) => a.keepAlive == b.keepAlive && a.expectContinue == b.expectContinue &&
                             a.request.headers().count() == b.request.headers().count(),
                         Err(_) => false,
