@@ -3,7 +3,7 @@
 that has a tests/ directory.
 
 usage: python3 tools/run_tests.py [--ceesafec PATH] [--filter TEXT] [--no-interp] [--sanitize] [--alloc-sweep]
-                                  [--cancel-sweep] [--timeout SECONDS] [--cflag FLAG]...
+                                  [--cancel-sweep] [--no-native] [--jobs N] [--timeout SECONDS] [--cflag FLAG]...
 
 Tests are `@test` functions in packages/<name>/tests/*.cee, part of their package. Each runs as its own process,
 natively, and must pass with no allocation left live (a leak fails it); a test past --timeout (default 120 s) fails.
@@ -17,16 +17,21 @@ package with C of its own (`c = [...]`), or depending on web_tls, is not interpr
               no leak.
 --cancel-sweep each passing test again once per suspension point, cancelled there (`--sweep cancel`, sampled past
               200): no panic, no leak.
+--no-native   leave out the plain native run, for a job that only sweeps (CI runs the two sweeps as jobs of their own).
+--jobs N      run up to N packages at once (default 1; 0: one per CPU), the slowest first (SLOWEST). A package's own runs stay in
+              order, one at a time: they share its out/ directory. Each run's line is printed as it ends.
 
 Expected values in tests are written by hand from the test's own reasoning or an outside oracle, never captured
 from a run (Web ADR 0005 §2.2).
 """
 import argparse
+import concurrent.futures
 import os
 import pathlib
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -35,6 +40,11 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # web_ws: sha1_rfc3174_vectors hashes RFC 3174's million-byte vector, 69-84 s alone on macOS arm64 and past 120 s on
 # a CI runner once (pull request #22's ceesafe-main job, 2026-11-14; docs/toolchain.md).
 INTERP_TIMEOUTS = {"web_ws": 300}
+
+# With --jobs, the packages that take longest start first, so the last to end is not a long one started late:
+# their order on ubuntu-24.04's runner, tests and sweeps together (pull request #69, 2026-12-05). Others follow by name.
+SLOWEST = ["web_http2", "web_client", "web_tls", "web_proxy", "web_http1", "web_quic", "web_http3", "web_server",
+           "web_transport", "web_static", "web_ws"]
 
 
 def main() -> int:
@@ -51,6 +61,8 @@ def main() -> int:
                     " own with -L and -Wl,-rpath: its clang does not read LIBRARY_PATH)")
     ap.add_argument("--exclude", default="", help="packages to leave out, comma-separated (CI's OpenSSL 3.0 job leaves"
                     " out web_quic and web_http3, which need OpenSSL 3.5: Web ADR 0014 §3.3)")
+    ap.add_argument("--no-native", action="store_true", help="leave out the plain native run (a sweep-only job)")
+    ap.add_argument("--jobs", type=int, default=1, help="packages run at once (default 1; 0: one per CPU)")
     args = ap.parse_args()
     # One line per run as it ends, even into a pipe: a job killed partway still shows where it got to.
     sys.stdout.reconfigure(line_buffering=True)
@@ -69,7 +81,7 @@ def main() -> int:
         native += ["--cflag", "-fsanitize=address,undefined", "--cflag", "-fno-omit-frame-pointer"]
     for flag in args.cflag:
         native += ["--cflag", flag]
-    modes = [("native", native)]
+    modes = [] if args.no_native else [("native", native)]
     if not args.no_interp:
         modes.append(("interp", ["--interp"]))  # its --timeout is per package: interp_timeout
     if args.alloc_sweep:
@@ -77,14 +89,20 @@ def main() -> int:
     if args.cancel_sweep:
         modes.append(("cancel sweep", native + ["--sweep", "cancel"]))
 
-    failed = 0
-    skipped = 0
-    for package in packages:
+    rank = {name: i for i, name in enumerate(SLOWEST)}
+    packages.sort(key=lambda p: (rank.get(p.name, len(SLOWEST)), p.name))
+    lock = threading.Lock()
+
+    def run_package(package: pathlib.Path) -> tuple[int, int]:
+        """Runs `package` in every mode, in order; returns its failed and skipped runs."""
         name = package.name
+        failed = 0
+        skipped = 0
         for mode, flags in modes:
             if mode == "interp" and has_c(package):
                 skipped += 1
-                print(f"skip {name} ({mode}): it runs C, which the interpreter cannot")
+                with lock:
+                    print(f"skip {name} ({mode}): it runs C, which the interpreter cannot")
                 continue
             command = [args.ceesafec, "test"] + flags
             if mode == "interp":
@@ -96,12 +114,19 @@ def main() -> int:
             took = f"{time.monotonic() - start:.0f} s"
             lines = (r.stdout + r.stderr).rstrip().splitlines()
             summary = next((l for l in reversed(lines) if l.startswith("ceesafec test:")), "no summary")
-            if r.returncode == 0:
-                print(f"ok   {name} ({mode}): {summary.removeprefix('ceesafec test: ')} ({took})")
-            else:
-                failed += 1
-                print(f"FAIL {name} ({mode}, {took})")
-                print("  " + "\n  ".join(lines))
+            with lock:
+                if r.returncode == 0:
+                    print(f"ok   {name} ({mode}): {summary.removeprefix('ceesafec test: ')} ({took})")
+                else:
+                    failed += 1
+                    print(f"FAIL {name} ({mode}, {took})")
+                    print("  " + "\n  ".join(lines))
+        return failed, skipped
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs if args.jobs > 0 else (os.cpu_count() or 1)) as pool:
+        results = list(pool.map(run_package, packages))
+    failed = sum(f for f, _ in results)
+    skipped = sum(s for _, s in results)
     print(f"run_tests: {len(packages) * len(modes) - failed - skipped} runs passed, {failed} failed, {skipped} skipped")
     return 1 if failed else 0
 
