@@ -148,8 +148,8 @@ to the release that has it.
 
 ## 8. Implementation notes (§3.2, 2026-12-06)
 
-- CeeSafe ADR 0319 (accepted the same day) adds `TaskSet.cancel(number)`, released in ceesafec 0.95.58, now the
-  minimum.
+- CeeSafe ADR 0319 (accepted the same day) adds `TaskSet.cancel(number)`, released in ceesafec 0.95.59 (after 0.95.58, another
+  session's), now the minimum.
 - `streamTask` runs `serveStream` directly: no race, no `reset` channel. On a client's `RST_STREAM` (or a stream
   error), `run` cancels the stream's task by its number (`cancelStream`) before `endLink` drops its link. The other
   ends of a link (`Done`, the stream's own reset, a crash, a held body sent) come after its task has ended, and cancel
