@@ -346,3 +346,28 @@ and ticket keys as a TCP one. Making that work changed four things here:
 label that frees the BIOs as well as the SSL, which already owns them. It now uses `fail_ssl`, with 0 failures in
 3390 sweep runs. web_tls's tests pass on macOS (OpenSSL 3.6.4), Debian 12 (3.5.9) and Windows 11 ARM64 (4.1.0), with
 no compiler warning.
+
+## 13. Amendment 7 (2026-12-06: OpenSSL's teardown at exit, under the allocation sweep)
+
+**Symptom.** CI's `ubuntu-24.04 (alloc sweep)` failed about half of main's runs since 2026-12-05. Each time, one run
+of a web_tls test leaked about 280 KB in 4,700 blocks. The test differed from run to run
+(`tls_sends_a_range_of_a_file`, `tls_sends_from_past_4_gib`, `both_ways_at_once`), and every leaked block came from
+OpenSSL's global setup, made under `CEE_ALLOC_FOREIGN_INIT` in `route_allocations`.
+
+**Cause.** The failed allocation was one of the last of the run, after the test had passed. It was inside
+`OPENSSL_cleanup`, the atexit handler that `OPENSSL_init_crypto` registers: in OpenSSL 3.0.13 (Ubuntu 24.04),
+`CRYPTO_free_ex_data` allocates while the teardown frees. When that allocation fails, 3.0.13 gives up the rest of
+the teardown and leaves its global tables unreachable. OpenSSL 3.0.22 (Debian 12) and 3.5 do not allocate there.
+The sweep always fails each of a run's last 50 allocations, but it numbers them by the count of the test's first
+run, and the count varies with timing. So which allocation number lands in the teardown, and whether it is one
+that matters, varies from run to run, and the failure came and went.
+
+**Decision.** Treat the teardown as the setup is treated: it runs once per process, so it is not swept.
+`route_allocations` registers `quiet_teardown` with `atexit` after `OPENSSL_init_ssl` has registered OpenSSL's own
+handler. Handlers run in reverse order, so `quiet_teardown` runs first and sets `initialising` on the exiting thread.
+The teardown's allocations are then `CEE_ALLOC_FOREIGN_INIT`: neither counted nor failed, and still counted as C's
+live blocks.
+
+**Measured** in an ubuntu:24.04 container with ceesafec 0.95.59. Before the fix, failing allocation 8435 of
+`tls_sends_a_range_of_a_file` reproduced CI's leak exactly: 282,915 bytes in 4,734 allocations. After it, that run
+passes with no leak, and web_tls's whole alloc sweep there has 0 failures in 4026 sweep runs (21 tests).
