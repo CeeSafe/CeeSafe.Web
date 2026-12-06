@@ -1,6 +1,8 @@
 # Web ADR 0031 — An HTTP/2 stream's task costs less to start and to end
 
-**Status:** proposed 2026-12-06. Raised by httpserver's h2c gap to the Rust servers (its
+**Status:** accepted 2026-12-06 (the owner: "I accept the Web ADR 0031 as written and go ahead with your
+recommendations."): §6's three questions as recommended, §3.1 now, a CeeSafe ADR for §3.2, no inline mode. Proposed
+the same day. Raised by httpserver's h2c gap to the Rust servers (its
 `docs/rust-aspnet-benchmark.md`, 2026-12-06 on `hanan`: geometric mean of the h2c rows, Hyper 0.95 and Axum 0.90 of
 httpserver's rate overall, but one worker at 4 connections answers `/small` at 54 979 a second against Hyper's 68 873).
 **Scope:** `web_http2`'s `serve.cee` (how a stream's task is started, told of a reset and ended), and possibly one
@@ -95,7 +97,7 @@ Running a stream's handler in the connection's task, with no child, would remove
 another's waits. An option `Limits.h2InlineStreams` for trusted applications could be offered, as `App.runShared` is
 for connections. I recommend not offering it: §2.1 and §2.2 keep isolation and, by §1.1, should close most of the gap.
 
-## 3. Decision (proposed)
+## 3. Decision
 
 ### 3.1 In CeeSafe.Web, at once
 
