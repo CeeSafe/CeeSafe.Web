@@ -39,6 +39,10 @@ public struct Limits {
     /// serving loop's grant of four frames at the default frame size, so a payload goes out in the turn that grants
     /// it. 0, or no more than the write buffer, sends each such write at once.
     public streamGatherBytes: usize;
+    /// The bytes of `Exchange.writeShared`'s pieces an HTTP/1.1 response keeps, uncopied, before it sends them with
+    /// what was written before them in one send (Web ADR 0030): 1 MiB. Also sent on `flush` and at the response's end.
+    /// 0 sends each piece at once.
+    public keptBytes: usize;
     /// Sends the `Date` field (RFC 9110 §6.6.1); off only for tests that compare bytes.
     public sendDate: bool;
     /// HTTP/1.1: each request's handler runs in its own isolated task (Web ADR 0017), so a trap is answered 500 and the
@@ -66,6 +70,7 @@ public struct Limits {
         writeBufferBytes: 16384,
         gatherBytes: 262144,
         streamGatherBytes: 65536,
+        keptBytes: 1048576,
         sendDate: true,
         isolateRequests: false,
     };

@@ -96,6 +96,10 @@ public struct Exchange<region r> {
     /// A streamed body's large writes, gathered until `limits.gatherBytes` (Web ADR 0026); while it holds anything,
     /// `pending` is empty and every write appends here, so the body keeps its order.
     private gathered: Vector<u8>;
+    /// `writeShared`'s pieces over HTTP/1.1, kept uncopied and sent after `gathered` and `pending` (Web ADR 0030), and
+    /// their bytes.
+    private kept: Vector<Arc<Vector<u8>>>;
+    private keptLength: usize;
 
     /// An exchange for `request`, whose body is framed by `framing`. `carry` holds the bytes received after the head;
     /// `out` the responses not yet sent; `pending` and `response` are reset here. `keepAlive` is the request's own
@@ -164,6 +168,8 @@ public struct Exchange<region r> {
             upgraded: false,
             trailerLines: Vector<u8>.create(),
             gathered: Vector<u8>.create(),
+            kept: Vector<Arc<Vector<u8>>>.create(),
+            keptLength: 0,
             trailerFields: HeaderBlock.create(),
             responseTrailers: HeaderBlock.create(),
         };
@@ -223,6 +229,8 @@ public struct Exchange<region r> {
             upgraded: false,
             trailerLines: Vector<u8>.create(),
             gathered: Vector<u8>.create(),
+            kept: Vector<Arc<Vector<u8>>>.create(),
+            keptLength: 0,
             trailerFields: HeaderBlock.create(),
             responseTrailers: HeaderBlock.create(),
         };
@@ -550,6 +558,9 @@ public struct Exchange<region r> {
         if (this.done) {
             return Err(HandlerError.Internal);
         }
+        if (this.kept.length > 0) {
+            await this.sendKept()?; // the pieces kept before these bytes go first (Web ADR 0030 §2.2)
+        }
         var at: usize = 0;
         while (at < bytes.length) {
             if (this.gathered.length > 0) {
@@ -582,6 +593,111 @@ public struct Exchange<region r> {
             at += n;
         }
         return Ok();
+    }
+
+    /// Writes `piece` as body, keeping a reference to it rather than copying it (Web ADR 0030). Over HTTP/1.1, for a
+    /// response with content, the exchange keeps the piece and sends the pieces it keeps, after what was written before
+    /// them, in one send without a copy (lib/std's `IoList`) once they reach `limits.keptBytes`, on `flush`, and at the
+    /// response's end. Elsewhere (HTTP/2, HTTP/3, an isolated request's relay, HEAD, 204, 304) it is
+    /// `write(piece.get().view())`. Framing, the declared length and errors are `write`'s.
+    public async fn writeShared(borrow mut this, piece: Arc<Vector<u8>>) -> Result<void, HandlerError> {
+        if (this.done) {
+            return Err(HandlerError.Internal);
+        }
+        if (!this.keeps()) {
+            return await this.write(piece.get().view());
+        }
+        let n = piece.get().length;
+        if (n == 0) {
+            return Ok();
+        }
+        match (this.kept.push(piece)) {
+            Ok() => {}
+            Err(_) => { return Err(HandlerError.Internal); }
+        }
+        this.keptLength += n;
+        if (this.keptLength >= this.limits.keptBytes) {
+            return await this.sendKept();
+        }
+        return Ok();
+    }
+
+    /// Whether `writeShared` keeps its piece (Web ADR 0030 §2.1): HTTP/1.1, not an isolated request's relay, and a
+    /// response with content to send.
+    fn keeps(borrow this) -> bool =>
+        !this.multiplexed && !this.relayed && !Methods.same(this.request.method(), Method.Head) &&
+            this.response.status().allowsContent();
+
+    /// HTTP/1.1: sends the head if it was not sent, then what is gathered or buffered and every kept piece, framed as
+    /// one chunk, in one send of an `IoList` (Web ADR 0030 §2.2). Nothing is copied but the chunk's size line.
+    async fn sendKept(borrow mut this) -> Result<void, HandlerError> {
+        if (!this.sent) {
+            await this.sendHead(this.response.contentLength())?;
+        }
+        let n = this.gathered.length + this.pending.length() + this.keptLength;
+        this.written += n as u64;
+        match (this.framing) {
+            ResponseFraming.NoContent => {
+                this.dropKept(); // a status set to 204 or 304 after the pieces were kept: counted, not sent
+                return Ok();
+            }
+            ResponseFraming.Length(total) => {
+                if (this.written > total) {
+                    this.keep = false; // more than declared: the framing would be wrong
+                    return Err(HandlerError.Internal);
+                }
+            }
+            ResponseFraming.Chunked => {
+                if (this.out.spareLength() < 18) {
+                    await this.flushOut()?;
+                }
+                match (Encoder.chunkHeader(n, this.out)) {
+                    Ok() => {}
+                    Err(_) => { return Err(HandlerError.Internal); }
+                }
+            }
+            ResponseFraming.UntilClose => {}
+        }
+        let chunked = match (this.framing) {
+            ResponseFraming.Chunked => true,
+            _ => false,
+        };
+        let crlf = "\r\n";
+        let crlfBytes = crlf.bytes();
+        let tail = if (chunked) crlfBytes else crlfBytes[0..0];
+        var list = IoList.create();
+        var listed = list.push(this.out.readable()).isOk() && list.push(this.gathered.view()).isOk() &&
+            list.push(this.pending.readable()).isOk();
+        for (i in 0..this.kept.length) {
+            listed = listed && list.push(this.kept[i].get().view()).isOk();
+        }
+        listed = listed && list.push(tail).isOk();
+        if (!listed) {
+            return Err(HandlerError.Internal);
+        }
+        match (await Transports.writeAllListWithin(
+            this.conn,
+            borrow list,
+            Deadline.after(this.limits.writeTimeoutMs),
+        )) {
+            Ok() => {}
+            Err(e) => {
+                this.keep = false;
+                return Err(HandlerError.Io(e));
+            }
+        }
+        this.out.clear();
+        this.dropKept();
+        return Ok();
+    }
+
+    /// Empties what `sendKept` sends after the head: the gathered vector (keeping its capacity), `pending`, the kept
+    /// pieces.
+    fn dropKept(borrow mut this) {
+        this.gathered.clear();
+        this.pending.clear();
+        this.kept.clear();
+        this.keptLength = 0;
     }
 
     /// Writes `length` bytes of `file` from `offset` as body, after what was written before (Web ADR 0013 §3.3): the head
@@ -778,7 +894,7 @@ public struct Exchange<region r> {
     /// it with (Web ADR 0026). Otherwise as `write`.
     async fn writeWhole(borrow mut this, body: Slice<u8>) -> Result<void, HandlerError> {
         if (!this.multiplexed && !this.done && this.pending.isEmpty() && this.gathered.length == 0 &&
-            body.length >= this.pending.capacity()) {
+            this.kept.length == 0 && body.length >= this.pending.capacity()) {
             return await this.sendDirect(body, body[0..0]);
         }
         return await this.write(body);
@@ -951,6 +1067,9 @@ public struct Exchange<region r> {
     async fn sendPending(borrow mut this) -> Result<void, HandlerError> {
         if (this.multiplexed) {
             return await this.streamPending(false);
+        }
+        if (this.kept.length > 0) {
+            return await this.sendKept(); // with what is gathered or buffered before the pieces (Web ADR 0030)
         }
         if (this.gathered.length > 0) {
             // What is gathered goes first (Web ADR 0026); `pending` is empty while it holds anything.
@@ -1262,7 +1381,8 @@ public struct Exchange<region r> {
             BodyState.Done => true,
             _ => false,
         };
-        if (this.sent || this.done || !is11 || !noBody || this.pending.length() > 0 || this.gathered.length > 0) {
+        if (this.sent || this.done || !is11 || !noBody || this.pending.length() > 0 || this.gathered.length > 0 ||
+            this.kept.length > 0) {
             return Err(HandlerError.Internal);
         }
         this.response.setStatus(Status.switchingProtocols());
@@ -1384,7 +1504,9 @@ public struct Exchange<region r> {
             let trailing = this.responseTrailers.count() > 0 && !bodyless;
             let length = match (this.response.contentLength()) {
                 Some(n) => Some(n),
-                null => if (trailing) null else Some((this.pending.length() + this.gathered.length) as u64),
+                null => if (trailing) null else Some(
+                    (this.pending.length() + this.gathered.length + this.keptLength) as u64,
+                ),
             };
             await this.sendHead(length)?;
         }

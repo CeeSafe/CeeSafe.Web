@@ -752,6 +752,32 @@ public interface Transport {
     async fn read(borrow mut this, buffer: SliceMut<u8>) -> Result<usize, NetError>;
     async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, NetError>;
     async fn writeVectored(borrow mut this, parts: borrow IoParts) -> Result<usize, NetError>;
+    async fn writeList(borrow mut this, parts: borrow IoList, skip: usize) -> Result<usize, NetError> {
+        let count = parts.count();
+        var left = skip;
+        var i: u32 = 0;
+        while (i < count && left >= parts.part(i).length) {
+            left -= parts.part(i).length;
+            i += 1;
+        }
+        if (i == count) {
+            return Ok(0);
+        }
+        let first = parts.part(i);
+        var step = IoParts.of(first[left..first.length]);
+        i += 1;
+        while (i < count) {
+            let part = parts.part(i);
+            if (part.length > 0) {
+                match (step.then(part)) {
+                    Some(p) => { step = p; }
+                    null => { break; }
+                }
+            }
+            i += 1;
+        }
+        return await this.writeVectored(borrow step);
+    }
     async fn shutdownWrite(borrow mut this) -> Result<void, NetError>;
     async fn sendFile(borrow mut this, file: borrow mut File, offset: u64, length: u64) -> Result<void, NetError>;
     @effects()
@@ -831,6 +857,28 @@ public async fn writeAllVectoredWithin(
 
 Writes every byte of `parts` as `writeAllVectored`, bounded by `deadline`: `Err(TimedOut)` once it passes,
 and the transport is then poisoned (§3.4).
+
+### Transports.writeAllList
+
+```ceesafe
+public async fn writeAllList(t: borrow mut dyn Transport, parts: borrow IoList) -> Result<void, NetError>
+```
+
+Writes every byte of `parts` (lib/std's `IoList`, CeeSafe ADR 0314), looping over `writeList`'s partial steps
+(Web ADR 0030 §2.3).
+
+### Transports.writeAllListWithin
+
+```ceesafe
+public async fn writeAllListWithin(
+    t: borrow mut dyn Transport,
+    parts: borrow IoList,
+    deadline: Deadline,
+) -> Result<void, NetError>
+```
+
+Writes every byte of `parts` as `writeAllList`, bounded by `deadline`: `Err(TimedOut)` once it passes, and the
+transport is then poisoned (§3.4).
 
 ### Transports.readWithin
 
