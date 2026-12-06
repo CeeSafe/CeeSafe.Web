@@ -14,7 +14,7 @@ framing, or to Web ADR 0016's promise that a trap in a stream's handler ends tha
 ### 1.1 What was measured
 
 `hanan` (AMD Ryzen 5 PRO 3600, Debian 12, Linux 6.1), httpserver's bench with CeeSafe.Web `0fc930a` and ceesafec
-0.95.54, one worker on CPU 0 against Hyper on one Tokio thread, `h2load -c 4 -m 10` on CPUs 3 and 4, `GET /small`
+0.95.54, one worker on CPU 0 against Hyper on one Tokio thread, `h2load -c 4 -m 1` on CPUs 3 and 4, `GET /small`
 (13 bytes), 8 s after a 1 s warm-up:
 
 | | Requests a second | CPU a request | User | Kernel | System calls a request |
@@ -133,3 +133,15 @@ to the release that has it.
    yes, rather than §2.2 (b).
 3. An opt-in inline mode without per-stream isolation (§2.4)? I recommend no, unless §3.1 and §3.2 leave most of the
    gap.
+
+## 7. Implementation notes (§3.1, 2026-12-06)
+
+- `credit` and `replies` were already one channel (`replies` was a clone of `credit`); the clone and the field are gone.
+  `reset` cannot join it while the race waits on it: a channel with two waiting receivers would hand a grant to the
+  race or a reset to `sendData`. It goes with the race, by §3.2.
+- A request whose HEADERS end the stream has no body channel: `Link.body` and `StreamPort.body` are optional, the port
+  starts `ended`, and `deliver` has nothing to send. Test: `a_request_without_a_body_reads_an_empty_one`.
+- The connection's `StreamContext` is made once, in `run`, as an `Arc`, and cloned for each stream.
+- Measured as §1.1 (one worker, h2c `/small`, 4 connections), three runs each, alternating: 54 380, 54 553 and 54 716
+  a second before, 56 278, 55 025 and 55 005 after; +1.6 %, the low end of §2.1's estimate. The race (§2.2) is the
+  larger part, and waits for §3.2.
