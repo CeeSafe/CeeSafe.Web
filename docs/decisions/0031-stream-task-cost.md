@@ -145,3 +145,24 @@ to the release that has it.
 - Measured as §1.1 (one worker, h2c `/small`, 4 connections), three runs each, alternating: 54 380, 54 553 and 54 716
   a second before, 56 278, 55 025 and 55 005 after; +1.6 %, the low end of §2.1's estimate. The race (§2.2) is the
   larger part, and waits for §3.2.
+
+## 8. Implementation notes (§3.2, 2026-12-06)
+
+- CeeSafe ADR 0319 (accepted the same day) adds `TaskSet.cancel(number)`, released in ceesafec 0.95.59 (after 0.95.58, another
+  session's), now the minimum.
+- `streamTask` runs `serveStream` directly: no race, no `reset` channel. On a client's `RST_STREAM` (or a stream
+  error), `run` cancels the stream's task by its number (`cancelStream`) before `endLink` drops its link. The other
+  ends of a link (`Done`, the stream's own reset, a crash, a held body sent) come after its task has ended, and cancel
+  nothing. A stream whose task could not be isolated (number 0) is not cancelled; it ends at its next wait for credit
+  or body, whose channels `endLink` closes.
+- Test: `a_reset_cancels_a_handler_waiting_on_its_own`. Stream 1's handler sleeps 10 s on a timer of its own and is
+  reset; stream 3, 300 ms later, answers how many such handlers were cancelled: "1". Without the cancel it answers
+  "0" (checked by removing it), since a reset stream's link goes and the connection's end, not the reset, would
+  cancel it. The reset comes in the same read as the HEADERS, so the task is cancelled before it first runs: the
+  interpreter's first model of ADR 0319 missed that case (the native runtime did not), and this test found it.
+- Measured as §1.1, three runs each, alternating with §3.1 alone: 55 084, 55 656 and 55 159 a second with §3.1,
+  56 704, 56 233 and 55 740 with §3.2 too: +1.7 %. From before this ADR (§7's first column), +3.1 % in all, 20 µs of CPU
+  a request against 21. Less than §2.2's estimate: removing the race took its tasks out, but `perf` still shows the
+  isolated task's start, its scheduling and the messages to the connection (`streamTask`, `cee_exec_tasks`,
+  `cee_cancelled`) as the larger part of what is left. Hyper's 68 873 stays ahead; what remains is the cost of a task
+  and its isolation per stream, which this ADR keeps by design (§2.4).
