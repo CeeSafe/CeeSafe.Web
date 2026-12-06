@@ -6,9 +6,12 @@
 //   - `Outgoing`, one channel for the connection: response heads, DATA, requests for send credit, body consumption
 //     (window updates), pushes, resets and the end;
 //   - its body channel, from the connection: request DATA, collected in a backlog bounded by the stream's receive
-//     window, so a slow handler never stalls the connection;
+//     window, so a slow handler never stalls the connection; none for a request without a body (Web ADR 0031 §2.1);
 //   - its credit channel: before each DATA the stream asks for credit, and the connection grants what the
-//     flow-control windows allow (Web ADR 0004 §3.4), so one stream waiting for its window holds back no other.
+//     flow-control windows allow (Web ADR 0004 §3.4), so one stream waiting for its window holds back no other; a
+//     push's answer comes on it too;
+//   - its reset channel, which the stream's race waits on.
+// What a stream needs of the connection's context is made once for the connection and shared (Web ADR 0031 §2.3).
 import web_core;
 import web_http;
 
@@ -108,10 +111,11 @@ struct Link {
     task: u64;
     /// Whether the stream's response head went to the engine: after it, a crash can only reset the stream.
     headSent: bool;
-    body: Channel<BodyPart>;
+    /// The request's body, to the stream's task; none for a request without one (Web ADR 0031 §2.1).
+    body: Channel<BodyPart>?;
+    /// Credit granted to the stream, and a push's answer: a stream waits for one or the other, never both at once.
     credit: Channel<u32>;
     reset: Channel<u8>;
-    replies: Channel<u32>;
     backlog: Vector<u8>;
     ended: bool;
     endSent: bool;
@@ -223,6 +227,21 @@ async fn run(
     var total: i64 = 0; // credit granted and not yet used, across streams
     var lastActive = Timer.now();
     var leaving = false;
+    // What each stream's task needs of the connection, made once and shared (Web ADR 0031 §2.3).
+    let shared = match (Arc<StreamContext>.create(StreamContext {
+        id: connection.id(),
+        acceptedAt: connection.acceptedAtMs(),
+        drain: connection.drain().share(),
+        peer: connection.peerAddress(),
+        local: connection.localAddress(),
+        identity: match (connection.peerIdentity().copy()) {
+            Ok(i) => i,
+            Err(_) => { return Err(NetError.OutOfMemory); },
+        },
+    })) {
+        Ok(c) => c,
+        Err(_) => { return Err(NetError.OutOfMemory); },
+    };
     // The client has stopped sending (a read of 0): a half-close (RFC 9293 §3.6), or it has gone. Either way no stream
     // can start, so GOAWAY goes out and nothing more is read. The streams in flight finish, writing their responses to
     // a client that may still read them (Web ADR 0012 §3.10). Each idle second a PING probes it: a client that has gone
@@ -251,7 +270,7 @@ async fn run(
                         Ok(h) => h,
                         Err(_) => { return Err(NetError.OutOfMemory); },
                     };
-                    startStream(set, connection, app, limits, engine, links, outgoing, mut kits, id, taken, !end)?;
+                    startStream(set, borrow shared, app, limits, engine, links, outgoing, mut kits, id, taken, !end)?;
                 }
                 H2Event.Data(id, end) => {
                     let n = data.length;
@@ -306,7 +325,19 @@ async fn run(
         loop {
             match (outgoing.tryRecv()) {
                 Some(m) => {
-                    await handle(set, connection, app, limits, engine, links, outgoing, mut kits, m, mut total)?;
+                    await handle(
+                        set,
+                        connection,
+                        borrow shared,
+                        app,
+                        limits,
+                        engine,
+                        links,
+                        outgoing,
+                        mut kits,
+                        m,
+                        mut total,
+                    )?;
                 }
                 null => { break; }
             }
@@ -360,7 +391,19 @@ async fn run(
                 }
                 Wake.Read(n) => { input.commit(n)?; }
                 Wake.Message(m) => {
-                    await handle(set, connection, app, limits, engine, links, outgoing, mut kits, m, mut total)?;
+                    await handle(
+                        set,
+                        connection,
+                        borrow shared,
+                        app,
+                        limits,
+                        engine,
+                        links,
+                        outgoing,
+                        mut kits,
+                        m,
+                        mut total,
+                    )?;
                 }
                 Wake.Timer => {
                     if (peerDone && links.length() > 0) {
@@ -375,7 +418,7 @@ async fn run(
 /// Starts request `id`'s task, or refuses the stream if the set is full.
 fn startStream(
     set: borrow TaskSet<NetError>,
-    connection: borrow ConnectionContext,
+    shared: borrow Arc<StreamContext>,
     app: borrow Arc<Box<dyn Application + Send + Share>>,
     limits: Limits,
     engine: borrow mut H2Connection,
@@ -390,11 +433,11 @@ fn startStream(
         Some(k) => k,
         null => makeKit(limits)?,
     };
-    let body = channel<BodyPart>(4)?;
+    // A request without a body has no channel for one (Web ADR 0031 §2.1): its exchange knows from `hasBody`.
+    let body: Channel<BodyPart>? = if (hasBody) Some(channel<BodyPart>(4)?) else null;
+    // Credit, and a push's answer: a stream waits for one or the other, never both at once.
     let credit = channel<u32>(1)?;
     let reset = channel<u8>(1)?;
-    // A push's answer comes on the credit channel: a stream waits for credit or for that answer, never both at once
-    let replies = credit.clone();
     // kept for a push's request, so only when the client takes pushes
     var scheme = Vector<u8>.create();
     var authority = Vector<u8>.create();
@@ -405,28 +448,20 @@ fn startStream(
             copyInto(mut authority, head.value(i))?;
         }
     }
-    let context = StreamContext {
-        id: connection.id(),
-        acceptedAt: connection.acceptedAtMs(),
-        drain: connection.drain().share(),
-        peer: connection.peerAddress(),
-        local: connection.localAddress(),
-        identity: match (connection.peerIdentity().copy()) {
-            Ok(i) => i,
-            Err(_) => { return Err(NetError.OutOfMemory); },
-        },
-    };
+    let context = shared.clone();
     let a = app.clone();
     let o = outgoing.clone();
-    let b = body.clone();
+    let b: Channel<BodyPart>? = match (borrow body) {
+        Some(ch) => Some(ch.clone()),
+        null => null,
+    };
     let c = credit.clone();
     let rs = reset.clone();
-    let rp = replies.clone();
     // Isolated (Web ADR 0016 §2.3): a trap in the application's handler ends this task alone, and the connection
     // resets the stream (`crashed`). A full set refuses the stream, as RFC 9113 §8.7 allows.
     let given = kitBytes(borrow kit);
     let started = set.trySpawnIsolated(NetError.Reset, async move () =>
-        await streamTask(a, context, id, head, hasBody, b, o, c, rp, rs, limits, kit));
+        await streamTask(a, context, id, head, hasBody, b, o, c, rs, limits, kit));
     let task = started ?? {
         engineOk(engine.resetStream(id, ErrorCodes.refusedStream()))?;
         return Ok();
@@ -440,7 +475,6 @@ fn startStream(
         body: body,
         credit: credit,
         reset: reset,
-        replies: replies,
         backlog: Vector<u8>.create(),
         ended: !hasBody,
         endSent: false,
@@ -471,6 +505,7 @@ fn startStream(
 async fn handle(
     set: borrow TaskSet<NetError>,
     connection: borrow ConnectionContext,
+    shared: borrow Arc<StreamContext>,
     app: borrow Arc<Box<dyn Application + Send + Share>>,
     limits: Limits,
     engine: borrow mut H2Connection,
@@ -532,7 +567,7 @@ async fn handle(
                         }
                         startStream(
                             set,
-                            connection,
+                            shared,
                             app,
                             limits,
                             engine,
@@ -550,7 +585,7 @@ async fn handle(
             }
             match (links.get(id)) {
                 Some(link) => {
-                    match (link.replies.trySend(answer as u32)) {
+                    match (link.credit.trySend(answer as u32)) {
                         Ok() => {}
                         Err(_) => {}
                     }
@@ -739,17 +774,28 @@ fn deliver(link: borrow mut Link) -> Result<void, NetError> {
     if (link.backlog.length > 0) {
         var chunk = Vector<u8>.create();
         alloc(chunk.extend(link.backlog.view()))?;
-        match (link.body.trySend(BodyPart.Data(chunk))) {
+        let body = match (borrow link.body) {
+            Some(b) => b,
+            null => { return Ok(); },
+        };
+        match (body.trySend(BodyPart.Data(chunk))) {
             Ok() => { link.backlog.clear(); }
             Err(_) => { return Ok(); } // full: the next Consumed tries again
         }
     }
     if (link.ended && !link.endSent) {
+        let body = match (borrow link.body) {
+            Some(b) => b,
+            null => {
+                link.endSent = true; // the task was told when it started: no body (Web ADR 0031 §2.1)
+                return Ok();
+            },
+        };
         let trailers = match (link.trailers.pop()) {
             Some(t) => t,
             null => HeaderBlock.create(),
         };
-        match (link.body.trySend(BodyPart.End(trailers))) {
+        match (body.trySend(BodyPart.End(trailers))) {
             Ok() => { link.endSent = true; }
             Err(BodyPart.End(back)) => {
                 // full: kept for the next try
@@ -773,7 +819,10 @@ fn endLink(links: borrow mut IdMap<Link>, id: u32, total: borrow mut i64) {
                 Ok() => {}
                 Err(_) => {}
             }
-            link.body.close();
+            match (borrow link.body) {
+                Some(b) => { b.close(); }
+                null => {}
+            }
             link.credit.close();
         }
         null => {}
@@ -935,10 +984,11 @@ async fn forwardCrashes(from: Channel<TaskCrash>, to: Channel<Outgoing>) -> Resu
 /// A stream task's end of its channels, as the `StreamSink` its exchange uses.
 struct StreamPort {
     id: u32;
-    body: Channel<BodyPart>;
+    /// None for a request without a body, whose port starts `ended`.
+    body: Channel<BodyPart>?;
     outgoing: Channel<Outgoing>;
+    /// Credit, and a push's answer.
     credit: Channel<u32>;
-    replies: Channel<u32>;
     current: Vector<u8>;
     at: usize;
     ended: bool;
@@ -960,7 +1010,11 @@ impl StreamSink for StreamPort {
             if (this.ended) {
                 return Ok(0);
             }
-            match (await this.body.recvAsync()) {
+            let body = match (borrow this.body) {
+                Some(b) => b,
+                null => { return Ok(0); },
+            };
+            match (await body.recvAsync()) {
                 Ok(Some(BodyPart.Data(bytes))) => {
                     this.current = bytes;
                     this.at = 0;
@@ -1048,7 +1102,7 @@ impl StreamSink for StreamPort {
             return Err(HandlerError.Internal);
         }
         await post(this.outgoing, Outgoing.Push(this.id, copy))?;
-        match (await this.replies.recvAsync()) {
+        match (await this.credit.recvAsync()) {
             Ok(Some(1)) => { return Ok(true); }
             Ok(_) => { return Ok(false); }
             Err(_) => { return Err(HandlerError.Io(NetError.Cancelled)); }
@@ -1072,14 +1126,13 @@ async fn post(outgoing: borrow Channel<Outgoing>, m: Outgoing) -> Result<void, H
 /// cancelled where it waits).
 async fn streamTask(
     app: borrow Arc<Box<dyn Application + Send + Share>>,
-    context: borrow StreamContext,
+    context: borrow Arc<StreamContext>,
     id: u32,
     head: borrow HeaderBlock,
     hasBody: bool,
-    body: borrow Channel<BodyPart>,
+    body: borrow Channel<BodyPart>?,
     outgoing: borrow Channel<Outgoing>,
     credit: borrow Channel<u32>,
-    replies: borrow Channel<u32>,
     reset: borrow Channel<u8>,
     limits: Limits,
     given: Box<StreamKit>,
@@ -1087,7 +1140,7 @@ async fn streamTask(
     var kit = given;
     let r: Result<Raced<u8>, NetError> = await Async.race(
         async () => {
-            await serveStream(app, context, id, head, hasBody, body, outgoing, credit, replies, limits, mut kit);
+            await serveStream(app, context.get(), id, head, hasBody, body, outgoing, credit, limits, mut kit);
             return Ok(0u8);
         },
         async () => {
@@ -1116,10 +1169,9 @@ async fn serveStream(
     id: u32,
     head: borrow HeaderBlock,
     hasBody: bool,
-    body: borrow Channel<BodyPart>,
+    body: borrow Channel<BodyPart>?,
     outgoing: borrow Channel<Outgoing>,
     credit: borrow Channel<u32>,
-    replies: borrow Channel<u32>,
     limits: Limits,
     kit: borrow mut StreamKit,
 ) {
@@ -1190,13 +1242,15 @@ async fn serveStream(
         });
     var port = StreamPort {
         id: id,
-        body: body.clone(),
+        body: match (body) {
+            Some(ch) => Some(ch.clone()),
+            null => null,
+        },
         outgoing: outgoing.clone(),
         credit: credit.clone(),
-        replies: replies.clone(),
         current: Vector<u8>.create(),
         at: 0,
-        ended: false,
+        ended: !hasBody,
         trailers: HeaderBlock.create(),
     };
     var none = NoTransport {};

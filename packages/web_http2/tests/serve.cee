@@ -631,6 +631,19 @@ async fn remaining_without_a_declared_length_is_null() -> Result<void, TestFailu
     return Check.isTrue(contains(log.view(), "data 1 f1 -;0;; "), "null before the body, 0 after");
 }
 
+/// A request without a body (END_STREAM on its HEADERS) has no body channel (Web ADR 0031 §2.1): a handler that reads
+/// it reads nothing, at once, and is answered.
+@test
+async fn a_request_without_a_body_reads_an_empty_one() -> Result<void, TestFailure> {
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let get = blockOf(":method: GET\n:scheme: https\n:path: /remaining\n:authority: example.test\n")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, get.view())?;
+    let out = await served(bytes, 300)?;
+    let log = frames(out)?;
+    return Check.isTrue(contains(log.view(), "data 1 f1 0;0;; "), "no body: 0 before reading, 0 after");
+}
+
 /// A request's trailers (HEADERS with END_STREAM after its DATA, RFC 9113 §8.1) reach the handler once it has read
 /// the body.
 @test
