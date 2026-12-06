@@ -1,6 +1,6 @@
 // HTTP/2's connection driver (Web ADR 0011 §3.2): one connection task owns the transport and the engine; each request
 // runs in its own stream task, a child of the connection's task set (CeeSafe ADR 0053), sharing the application
-// through `Arc` and racing its handler against its reset.
+// through `Arc`; a reset from the client cancels the stream's task (`TaskSet.cancel`).
 //
 // A stream task talks to its connection through channels:
 //   - `Outgoing`, one channel for the connection: response heads, DATA, requests for send credit, body consumption
@@ -10,7 +10,7 @@
 //   - its credit channel: before each DATA the stream asks for credit, and the connection grants what the
 //     flow-control windows allow (Web ADR 0004 §3.4), so one stream waiting for its window holds back no other; a
 //     push's answer comes on it too;
-//   - its reset channel, which the stream's race waits on.
+//   - no reset channel: a reset cancels the stream's task itself (CeeSafe ADR 0319, Web ADR 0031 §2.2).
 // What a stream needs of the connection's context is made once for the connection and shared (Web ADR 0031 §2.3).
 import web_core;
 import web_http;
@@ -115,7 +115,6 @@ struct Link {
     body: Channel<BodyPart>?;
     /// Credit granted to the stream, and a push's answer: a stream waits for one or the other, never both at once.
     credit: Channel<u32>;
-    reset: Channel<u8>;
     backlog: Vector<u8>;
     ended: bool;
     endSent: bool;
@@ -311,8 +310,14 @@ async fn run(
                     alloc(fields.push(":status".bytes(), "431".bytes(), false))?;
                     engineOk(engine.sendHeaders(id, fields, true))?;
                 }
-                H2Event.Reset(id, _) => { endLink(links, id, mut total); }
-                H2Event.StreamError(id, _) => { endLink(links, id, mut total); }
+                H2Event.Reset(id, _) => {
+                    cancelStream(set, links, id);
+                    endLink(links, id, mut total);
+                }
+                H2Event.StreamError(id, _) => {
+                    cancelStream(set, links, id);
+                    endLink(links, id, mut total);
+                }
                 H2Event.WindowOpened(id) => {
                     grantAll(engine, links, id, mut total);
                     pushAllHeld(engine, links, id, mut total)?;
@@ -437,7 +442,6 @@ fn startStream(
     let body: Channel<BodyPart>? = if (hasBody) Some(channel<BodyPart>(4)?) else null;
     // Credit, and a push's answer: a stream waits for one or the other, never both at once.
     let credit = channel<u32>(1)?;
-    let reset = channel<u8>(1)?;
     // kept for a push's request, so only when the client takes pushes
     var scheme = Vector<u8>.create();
     var authority = Vector<u8>.create();
@@ -456,12 +460,11 @@ fn startStream(
         null => null,
     };
     let c = credit.clone();
-    let rs = reset.clone();
     // Isolated (Web ADR 0016 §2.3): a trap in the application's handler ends this task alone, and the connection
     // resets the stream (`crashed`). A full set refuses the stream, as RFC 9113 §8.7 allows.
     let given = kitBytes(borrow kit);
     let started = set.trySpawnIsolated(NetError.Reset, async move () =>
-        await streamTask(a, context, id, head, hasBody, b, o, c, rs, limits, kit));
+        await streamTask(a, context, id, head, hasBody, b, o, c, limits, kit));
     let task = started ?? {
         engineOk(engine.resetStream(id, ErrorCodes.refusedStream()))?;
         return Ok();
@@ -474,7 +477,6 @@ fn startStream(
         headSent: false,
         body: body,
         credit: credit,
-        reset: reset,
         backlog: Vector<u8>.create(),
         ended: !hasBody,
         endSent: false,
@@ -810,15 +812,22 @@ fn deliver(link: borrow mut Link) -> Result<void, NetError> {
     return Ok();
 }
 
-/// A stream is over: its task is told (if still running) and its link dropped, with its unused credit.
+/// The client reset stream `id`, or it failed: its task is cancelled where it waits, its handler with it (CeeSafe ADR
+/// 0319, Web ADR 0031 §2.2). A task that could not be isolated (number 0) is not: it ends at its next wait for credit
+/// or body, whose channels `endLink` closes.
+fn cancelStream(set: borrow TaskSet<NetError>, links: borrow IdMap<Link>, id: u32) {
+    match (links.get(id)) {
+        Some(link) => { let _ = set.cancel(link.task); }
+        null => {}
+    }
+}
+
+/// A stream is over: its link is dropped, with its unused credit, and its channels closed, so a task still running
+/// sees the end at its next wait on them.
 fn endLink(links: borrow mut IdMap<Link>, id: u32, total: borrow mut i64) {
     match (links.remove(id)) {
         Some(link) => {
             total -= link.outstanding;
-            match (link.reset.trySend(1)) {
-                Ok() => {}
-                Err(_) => {}
-            }
             match (borrow link.body) {
                 Some(b) => { b.close(); }
                 null => {}
@@ -1122,8 +1131,8 @@ async fn post(outgoing: borrow Channel<Outgoing>, m: Outgoing) -> Result<void, H
     }
 }
 
-/// A stream's task: the application's handler for its request, unless the stream is reset first (then the handler is
-/// cancelled where it waits).
+/// A stream's task: the application's handler for its request. A reset from the client cancels the task itself where
+/// it waits (`TaskSet.cancel`, CeeSafe ADR 0319; Web ADR 0031 §2.2), and it still gives its kit back.
 async fn streamTask(
     app: borrow Arc<Box<dyn Application + Send + Share>>,
     context: borrow Arc<StreamContext>,
@@ -1133,27 +1142,11 @@ async fn streamTask(
     body: borrow Channel<BodyPart>?,
     outgoing: borrow Channel<Outgoing>,
     credit: borrow Channel<u32>,
-    reset: borrow Channel<u8>,
     limits: Limits,
     given: Box<StreamKit>,
 ) -> Result<void, NetError> {
     var kit = given;
-    let r: Result<Raced<u8>, NetError> = await Async.race(
-        async () => {
-            await serveStream(app, context.get(), id, head, hasBody, body, outgoing, credit, limits, mut kit);
-            return Ok(0u8);
-        },
-        async () => {
-            match (await reset.recvAsync()) {
-                Ok(_) => { return Ok(1u8); }
-                Err(e) => { return Err(NetErrors.fromAsync(e)); }
-            }
-        },
-    );
-    match (r) {
-        Ok(_) => {}
-        Err(_) => {}
-    }
+    await serveStream(app, context.get(), id, head, hasBody, body, outgoing, credit, limits, mut kit);
     clearKit(mut kit);
     match (outgoing.trySend(Outgoing.Done(id, kit))) {
         Ok() => {}

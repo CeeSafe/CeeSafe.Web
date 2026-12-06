@@ -138,7 +138,10 @@ fn remainingOf(r: u64?, out: borrow mut Vector<u8>) -> Result<void, AllocError> 
     return out.push(59);
 }
 
-struct Site {}
+struct Site {
+    /// How many `/stall` handlers were cancelled where they slept (`/stalls` answers it).
+    stalls: Arc<AtomicU64>;
+}
 
 impl Application for Site {
     async fn handle(
@@ -232,9 +235,22 @@ impl Application for Site {
         if (Ascii.equals(path.bytes(), "/stall")) {
             match (await Timer.sleep(10000)) {
                 Ok() => {}
-                Err(_) => { return Err(HandlerError.Io(NetError.Cancelled)); }
+                Err(_) => {
+                    let _ = this.stalls.get().fetchAdd(1);
+                    return Err(HandlerError.Io(NetError.Cancelled));
+                }
             }
             return await exchange.send(Status.ok(), "stall".bytes());
+        }
+        if (Ascii.equals(path.bytes(), "/stalls")) {
+            // After 50 ms, how many `/stall` handlers have been cancelled: "0" to "9" (Web ADR 0031 §2.2's test).
+            match (await Timer.sleep(50)) {
+                Ok() => {}
+                Err(_) => { return Err(HandlerError.Io(NetError.Cancelled)); }
+            }
+            let n = this.stalls.get().load();
+            let digit = [48u8 + truncate<u8>(if (n > 9) 9u64 else n); 1];
+            return await exchange.send(Status.ok(), digit[..]);
         }
         if (Ascii.equals(path.bytes(), "/big")) {
             var chunk = [0x78u8; 10000];
@@ -385,7 +401,12 @@ async fn servedAs(
         drain: drain.share(),
         output: Vector<u8>.create(),
     };
-    let site: Box<dyn Application + Send + Share> = match (Box.create(Site {})) {
+    let site: Box<dyn Application + Send + Share> = match (Box.create(Site {
+        stalls: match (Arc<AtomicU64>.create(AtomicU64.create(0))) {
+            Ok(a) => a,
+            Err(_) => { return Err(TestFailure.create("an arc")); },
+        },
+    })) {
         Ok(b) => b,
         Err(_) => { return Err(TestFailure.create("a box")); },
     };

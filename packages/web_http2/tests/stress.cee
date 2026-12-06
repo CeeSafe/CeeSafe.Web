@@ -435,6 +435,23 @@ async fn a_body_written_whole_is_not_sent_for_head_or_204() -> Result<void, Test
 }
 
 @test
+async fn a_reset_cancels_a_handler_waiting_on_its_own() -> Result<void, TestFailure> {
+    // Stream 1's handler sleeps 10 s on a timer of its own, not on anything of the stream's; the client resets it.
+    // The reset cancels its task where it waits (CeeSafe ADR 0319, Web ADR 0031 §2.2): stream 3, 50 ms later, finds
+    // it cancelled ("1"), while the connection still serves. Without, it would sleep on until the connection's end.
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let stall = getBlock("/stall")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, stall.view())?;
+    frameHex(mut bytes, FrameTypes.rstStream(), 0, 1, "00000008")?;
+    let stalls = getBlock("/stalls")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 3, stalls.view())?;
+    let out = await served(bytes, 500)?;
+    let three = dataOf(out, 3)?;
+    return Check.equalBytes("1".bytes(), three.view());
+}
+
+@test
 async fn a_stream_reset_before_its_body_leaves_the_connection_serving() -> Result<void, TestFailure> {
     // Stream 1 asks for 60 000 bytes and is reset at once (CANCEL); what it sends after the reset is dropped
     // (RFC 9113 §5.4.2) wherever it waits. Stream 3 is answered.
