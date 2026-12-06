@@ -1,7 +1,7 @@
 # Toolchain
 
 Policy (implementation plan §11.6, Web ADR 0006): **main builds with released ceesafec only.** Each milestone records
-the minimum release it needs. CI runs the released binary; a separate, non-blocking job builds against CeeSafe main.
+the minimum release it needs. CI runs the released binary; a separate, non-blocking job builds against CeeSafe main, on main's pushes only (from 2026-12-06).
 While a U item is being developed in CeeSafe, `~/dev/CeeSafe/out/ceesafec` may be used locally on a branch, but code
 that needs an unreleased compiler is not merged to main.
 

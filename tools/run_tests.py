@@ -39,7 +39,9 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 # A package's least --timeout in the interpreter, where one of its tests needs more than the default.
 # web_ws: sha1_rfc3174_vectors hashes RFC 3174's million-byte vector, 69-84 s alone on macOS arm64 and past 120 s on
 # a CI runner once (pull request #22's ceesafe-main job, 2026-11-14; docs/toolchain.md).
-INTERP_TIMEOUTS = {"web_ws": 300}
+# web_transport: mock_copies_from_past_4_gib, 32-34 s alone on macOS arm64, past 120 s in pull request #73's
+# ceesafe-main job (2026-12-06), where one package per CPU ran at once.
+INTERP_TIMEOUTS = {"web_ws": 300, "web_transport": 300}
 
 # With --jobs, the packages that take longest start first, so the last to end is not a long one started late:
 # their order on ubuntu-24.04's runner, tests and sweeps together (pull request #69, 2026-12-05). Others follow by name.
