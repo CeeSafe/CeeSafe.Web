@@ -22,6 +22,7 @@
 #include <openssl/x509v3.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifndef WT_STANDALONE
 #include "ceesafe/foreign.h"
@@ -384,6 +385,15 @@ static void each_asym(EVP_ASYM_CIPHER *x, void *arg) { (void)x; (void)arg; }
 static void each_decoder(OSSL_DECODER *x, void *arg) { (void)x; (void)arg; }
 static void each_encoder(OSSL_ENCODER *x, void *arg) { (void)x; (void)arg; }
 
+/* OpenSSL frees its global state at exit, in the atexit handler OPENSSL_init_crypto registers (OPENSSL_cleanup), and
+   that teardown allocates too (3.0.13's CRYPTO_free_ex_data does). When the allocation sweep failed one of those
+   allocations, 3.0.13 gave up the teardown and its global tables leaked (Web ADR 0002 amendment 7). Like the setup,
+   the teardown runs once per process: this handler, registered after OpenSSL's and so run before it, marks it on the
+   exiting thread. */
+static void quiet_teardown(void) {
+    initialising = 1;
+}
+
 static CRYPTO_ONCE route_once = CRYPTO_ONCE_STATIC_INIT;
 
 /* OpenSSL accepts allocation functions only before its first allocation; a configuration is the first thing the shim
@@ -396,6 +406,7 @@ static void route_allocations(void) {
     }
     initialising = 1;
     (void)OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS | OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL);
+    (void)atexit(quiet_teardown); /* after OpenSSL's own, which OPENSSL_init_ssl registered */
     /* OpenSSL finishes its global setup lazily: the default provider at the first fetch, and its table of algorithm
        names one kind at a time, at the first use of each (ciphers, digests, signatures, decoders, …). OpenSSL 3.0.22
        leaks the entries it was adding when an allocation fails there (Web ADR 0002 amendment 5.7). So the setup walks
