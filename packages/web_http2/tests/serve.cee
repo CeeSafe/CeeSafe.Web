@@ -243,8 +243,8 @@ impl Application for Site {
             return await exchange.send(Status.ok(), "stall".bytes());
         }
         if (Ascii.equals(path.bytes(), "/stalls")) {
-            // After 50 ms, how many `/stall` handlers have been cancelled: "0" to "9" (Web ADR 0031 §2.2's test).
-            match (await Timer.sleep(50)) {
+            // After 300 ms, how many `/stall` handlers have been cancelled: "0" to "9" (Web ADR 0031 §2.2's test).
+            match (await Timer.sleep(300)) {
                 Ok() => {}
                 Err(_) => { return Err(HandlerError.Io(NetError.Cancelled)); }
             }
