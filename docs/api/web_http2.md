@@ -1018,7 +1018,8 @@ The values an endpoint assumes until its peer's SETTINGS arrive (§6.5.2): no li
 public fn server(maxHeaderListSize: u32) -> H2Settings
 ```
 
-What the server announces (Web ADR 0011 §3.3), with `maxHeaderListSize` from the server's limits.
+What the server announces (Web ADR 0011 §3.3, Web ADR 0032), with `maxHeaderListSize` from the server's
+limits. Each stream's window is 1 MiB: at 65,535 an upload moved at 64 KiB a round trip.
 
 ### H2Settings.client
 
