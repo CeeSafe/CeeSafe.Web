@@ -8,7 +8,8 @@ public struct Limits {
     public maxHeadBytes: usize;
     /// Field lines; more is 431. At most `HeaderList.capacity()` (64).
     public maxHeaders: u32;
-    /// A request body; longer is 413.
+    /// A request body, on every protocol: a longer declared `content-length` is 413 before the handler runs; a body
+    /// that grows past it is 413 on HTTP/1.1 and a reset stream on HTTP/2 and HTTP/3 (F33).
     public maxBodyBytes: u64;
     /// Chunk extensions on one chunk's size line, in bytes; more is 400.
     public maxChunkExtensionBytes: usize;

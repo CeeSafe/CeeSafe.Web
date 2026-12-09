@@ -116,6 +116,8 @@ struct Link {
     /// Credit granted to the stream, and a push's answer: a stream waits for one or the other, never both at once.
     credit: Channel<u32>;
     backlog: Vector<u8>;
+    /// The request body's bytes received so far: past `Limits.maxBodyBytes` the stream is reset (F33).
+    received: u64;
     ended: bool;
     endSent: bool;
     /// The trailers to send with the end (at most one block: a vector, so `deliver` can move it out with `pop`).
@@ -270,23 +272,58 @@ async fn run(
                         Ok(h) => h,
                         Err(_) => { return Err(NetError.OutOfMemory); },
                     };
-                    startStream(set, borrow shared, app, limits, engine, links, outgoing, mut kits, id, taken, !end)?;
+                    // A declared body past the limit is 413 before the handler runs, as on HTTP/1.1 (F33); the
+                    // stream is then reset with NO_ERROR, so the client stops sending it (RFC 9113 §8.1).
+                    if (!end && declaredLength(borrow taken) > limits.maxBodyBytes) {
+                        var fields = HeaderBlock.create();
+                        alloc(fields.push(":status".bytes(), "413".bytes(), false))?;
+                        engineOk(engine.sendHeaders(id, fields, true))?;
+                        engineOk(engine.resetStream(id, ErrorCodes.noError()))?;
+                    } else {
+                        startStream(
+                            set,
+                            borrow shared,
+                            app,
+                            limits,
+                            engine,
+                            links,
+                            outgoing,
+                            mut kits,
+                            id,
+                            taken,
+                            !end,
+                        )?;
+                    }
                 }
                 H2Event.Data(id, end) => {
                     let n = data.length;
                     var known = false;
+                    var over = false;
+                    var unread: usize = 0;
                     match (links.getMut(id)) {
                         Some(link) => {
                             known = true;
-                            alloc(link.backlog.extend(data.view()))?;
-                            if (end) {
-                                link.ended = true;
+                            link.received += n as u64;
+                            if (link.received > limits.maxBodyBytes) {
+                                // More than the limit arrived (no content-length, or a wrong one): reset (F33).
+                                over = true;
+                                unread = link.backlog.length;
+                            } else {
+                                alloc(link.backlog.extend(data.view()))?;
+                                if (end) {
+                                    link.ended = true;
+                                }
+                                deliver(link)?;
                             }
-                            deliver(link)?;
                         }
                         null => {}
                     }
-                    if (!known) {
+                    if (over) {
+                        cancelStream(set, links, id);
+                        endLink(links, id, mut total);
+                        engineOk(engine.resetStream(id, ErrorCodes.cancel()))?;
+                        engineOk(engine.consumed(id, n + unread))?; // the connection's window, for what is dropped
+                    } else if (!known) {
                         engineOk(engine.consumed(id, n))?; // a stream already done: its window comes back at once
                     }
                 }
@@ -479,6 +516,7 @@ fn startStream(
         body: body,
         credit: credit,
         backlog: Vector<u8>.create(),
+        received: 0,
         ended: !hasBody,
         endSent: false,
         trailers: Vector<HeaderBlock>.create(),
@@ -816,6 +854,24 @@ fn deliver(link: borrow mut Link) -> Result<void, NetError> {
 /// The client reset stream `id`, or it failed: its task is cancelled where it waits, its handler with it (CeeSafe ADR
 /// 0319, Web ADR 0031 §2.2). A task that could not be isolated (number 0) is not: it ends at its next wait for credit
 /// or body, whose channels `endLink` closes.
+/// The request's declared `content-length`; 0 when there is none or it is not a number (the engine checks it against
+/// the DATA received, RFC 9113 §8.1.1).
+fn declaredLength(head: borrow HeaderBlock) -> u64 {
+    for (i in 0..head.count()) {
+        if (named(head.name(i), "content-length")) {
+            var n: u64 = 0;
+            for (b in head.value(i)) {
+                if (b < 48 || b > 57 || n > 0x0CCCCCCCCCCCCCCC) {
+                    return 0;
+                }
+                n = n * 10 + (b - 48) as u64;
+            }
+            return n;
+        }
+    }
+    return 0;
+}
+
 fn cancelStream(set: borrow TaskSet<NetError>, links: borrow IdMap<Link>, id: u32) {
     match (links.get(id)) {
         Some(link) => { let _ = set.cancel(link.task); }

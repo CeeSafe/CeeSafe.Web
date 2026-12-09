@@ -344,7 +344,7 @@ impl Application for Site {
 
 /// Serves the scripted client's `input` with `Site`, the client leaving after `closeAfterMs`; what the server wrote.
 async fn served(input: borrow Vector<u8>, closeAfterMs: u64) -> Result<Vector<u8>, TestFailure> =>
-    await servedAs(input, closeAfterMs, 0, false, 0, false, 0);
+    await servedAs(input, closeAfterMs, 0, false, 0, false, 0, 0);
 
 /// `served`, with the server's drain started after `drainAfterMs` (0: never).
 async fn servedDraining(
@@ -352,7 +352,7 @@ async fn servedDraining(
     closeAfterMs: u64,
     drainAfterMs: u64,
 ) -> Result<Vector<u8>, TestFailure> =>
-    await servedAs(input, closeAfterMs, drainAfterMs, false, 0, false, 0);
+    await servedAs(input, closeAfterMs, drainAfterMs, false, 0, false, 0, 0);
 
 /// `served`, with a client that half-closes after `closeAfterMs` and keeps reading until `goneAfterMs` (0: always).
 async fn servedHalfClosed(
@@ -360,15 +360,15 @@ async fn servedHalfClosed(
     closeAfterMs: u64,
     goneAfterMs: u64,
 ) -> Result<Vector<u8>, TestFailure> =>
-    await servedAs(input, closeAfterMs, 0, true, goneAfterMs, false, 0);
+    await servedAs(input, closeAfterMs, 0, true, goneAfterMs, false, 0, 0);
 
 /// `served`, with the server's `Date` on.
 async fn servedDated(input: borrow Vector<u8>, closeAfterMs: u64) -> Result<Vector<u8>, TestFailure> =>
-    await servedAs(input, closeAfterMs, 0, false, 0, true, 0);
+    await servedAs(input, closeAfterMs, 0, false, 0, true, 0, 0);
 
 /// `served`, the input coming `piece` bytes a read, each read completing even when cancelled (`Client`).
 async fn servedInPieces(input: borrow Vector<u8>, closeAfterMs: u64, piece: usize) -> Result<Vector<u8>, TestFailure> =>
-    await servedAs(input, closeAfterMs, 0, false, 0, false, piece);
+    await servedAs(input, closeAfterMs, 0, false, 0, false, piece, 0);
 
 async fn servedAs(
     input: borrow Vector<u8>,
@@ -378,6 +378,7 @@ async fn servedAs(
     goneAfterMs: u64,
     sendDate: bool,
     piece: usize,
+    maxBody: u64,
 ) -> Result<Vector<u8>, TestFailure> {
     var copy = Vector<u8>.create();
     for (b in input.view()) {
@@ -417,6 +418,9 @@ async fn servedAs(
     let context = ConnectionContext.create(1, Timer.now(), drain);
     var limits = Limits.defaults();
     limits.sendDate = sendDate;
+    if (maxBody > 0) {
+        limits.maxBodyBytes = maxBody;
+    }
     match (await serveH2(mut client, context, app, limits, "".bytes())) {
         Ok() => {}
         Err(_) => { return Err(TestFailure.create("serveH2 failed")); }
@@ -638,6 +642,56 @@ async fn remaining_is_the_declared_length() -> Result<void, TestFailure> {
     let out = await served(bytes, 300)?;
     let log = frames(out)?;
     return Check.isTrue(contains(log.view(), "data 1 f1 6;0;; "), "6 before the body, 0 after");
+}
+
+/// `served`, with `Limits.maxBodyBytes` at `maxBody`.
+async fn servedLimited(input: borrow Vector<u8>, closeAfterMs: u64, maxBody: u64) -> Result<Vector<u8>, TestFailure> =>
+    await servedAs(input, closeAfterMs, 0, false, 0, false, 0, maxBody);
+
+/// F33: a declared body past `Limits.maxBodyBytes` is answered 413 before the handler runs, as on HTTP/1.1, and the
+/// stream reset with NO_ERROR so the client stops sending it (RFC 9113 §8.1).
+@test
+async fn a_declared_body_past_the_limit_is_413() -> Result<void, TestFailure> {
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let post = blockOf(":method: POST\n:scheme: https\n:path: /echo\n:authority: example.test\ncontent-length: 20\n")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders(), 1, post.view())?;
+    frame(mut bytes, FrameTypes.data(), 0, 1, "0123456789".bytes())?;
+    let get = getBlock("/hello")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 3, get.view())?;
+    let out = await servedLimited(bytes, 300, 10)?;
+    let log = frames(out)?;
+    Check.isTrue(contains(log.view(), "headers 1 f5 413; rst 1 code 0; "), "413, then a reset with NO_ERROR")?;
+    Check.isTrue(!contains(log.view(), "data 1"), "the handler never ran")?;
+    return Check.isTrue(contains(log.view(), "data 3 f1 hello; "), "the connection serves the next stream");
+}
+
+/// F33: a body with no declared length is reset once what arrived passes the limit.
+@test
+async fn a_body_past_the_limit_is_reset() -> Result<void, TestFailure> {
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let post = blockOf(":method: POST\n:scheme: https\n:path: /echo\n:authority: example.test\n")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders(), 1, post.view())?;
+    frame(mut bytes, FrameTypes.data(), 0, 1, "0123456".bytes())?;
+    frame(mut bytes, FrameTypes.data(), FrameFlags.endStream(), 1, "789ab".bytes())?;
+    let out = await servedLimited(bytes, 300, 10)?;
+    let log = frames(out)?;
+    Check.isTrue(contains(log.view(), "rst 1 code 8; "), "the stream reset (CANCEL)")?;
+    return Check.isTrue(!contains(log.view(), "0123456789ab"), "the body never reached the handler whole");
+}
+
+/// F33: a body at the limit is served.
+@test
+async fn a_body_at_the_limit_is_served() -> Result<void, TestFailure> {
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let post = blockOf(":method: POST\n:scheme: https\n:path: /echo\n:authority: example.test\ncontent-length: 10\n")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders(), 1, post.view())?;
+    frame(mut bytes, FrameTypes.data(), FrameFlags.endStream(), 1, "0123456789".bytes())?;
+    let out = await servedLimited(bytes, 300, 10)?;
+    let log = frames(out)?;
+    return Check.isTrue(contains(log.view(), "data 1 f1 0123456789; "), "echoed whole");
 }
 
 @test
