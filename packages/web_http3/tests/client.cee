@@ -127,13 +127,35 @@ struct TestClient {
     }
 
     /// Sends a request on a new stream, its body (if any) sent over the next turns: its stream.
-    fn request(borrow mut this, method: StringView, path: StringView, body: Slice<u8>) -> Result<i64, TestFailure> {
+    fn request(borrow mut this, method: StringView, path: StringView, body: Slice<u8>) -> Result<i64, TestFailure> =>
+        this.requestAs(method, path, body, false);
+
+    /// `request`, with a `content-length` of the body's length.
+    fn requestWithLength(
+        borrow mut this,
+        method: StringView,
+        path: StringView,
+        body: Slice<u8>,
+    ) -> Result<i64, TestFailure> => this.requestAs(method, path, body, true);
+
+    fn requestAs(
+        borrow mut this,
+        method: StringView,
+        path: StringView,
+        body: Slice<u8>,
+        declared: bool,
+    ) -> Result<i64, TestFailure> {
         let stream = quic(this.conn.openStream(), "a request stream")?;
         var f = H3Fields.create();
         mem(f.add(":method".bytes(), method.bytes()))?;
         mem(f.add(":scheme".bytes(), "https".bytes()))?;
         mem(f.add(":authority".bytes(), "localhost".bytes()))?;
         mem(f.add(":path".bytes(), path.bytes()))?;
+        if (declared) {
+            var length = Vector<u8>.create();
+            mem(length.appendNumber(truncate<i64>(body.length)))?;
+            mem(f.add("content-length".bytes(), length.view()))?;
+        }
         h3(this.h3.request(stream, f, body.length > 0), "a request")?;
         mem(this.answers.push(answer(stream)))?;
         if (body.length > 0) {

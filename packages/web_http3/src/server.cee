@@ -19,6 +19,7 @@ fn h3NoErrorCode() -> u64 => 0x100;
 fn h3InternalError() -> u64 => 0x102;
 fn h3RequestRejected() -> u64 => 0x10b;
 fn h3ExcessiveLoad() -> u64 => 0x107;
+fn h3RequestCancelled() -> u64 => 0x10c;
 
 /// Between the first GOAWAY, a notice, and the final one with the last stream accepted (RFC 9114 §5.2): time for
 /// requests already sent to arrive.
@@ -57,6 +58,8 @@ struct Link {
     acks: Channel<u8>;
     reset: Channel<u8>;
     backlog: Vector<u8>;
+    /// The request body's bytes received so far: past `Limits.maxBodyBytes` the stream is reset (F33).
+    received: u64;
     ended: bool;
     endSent: bool;
     /// The trailers to send with the end (at most one block).
@@ -341,6 +344,16 @@ async fn run(
                             if (!fin) {
                                 let _ = link.stopReading(stream, h3NoErrorCode());
                             }
+                        } else if (!fin && declaredLength(borrow head) > server.limits.maxBodyBytes) {
+                            // A declared body past the limit is 413 before the handler runs, as on HTTP/1.1 and
+                            // HTTP/2 (F33); its body is not read (RFC 9114 §4.1.2).
+                            var f = H3Fields.create();
+                            alloc(f.add(":status".bytes(), "413".bytes()))?;
+                            match (h3.respond(stream, f, false)) {
+                                Ok() => {}
+                                Err(_) => {}
+                            }
+                            let _ = link.stopReading(stream, h3NoErrorCode());
                         } else {
                             startRequest(
                                 set,
@@ -361,15 +374,30 @@ async fn run(
                 H3Event.Data(stream, n) => {
                     let key = truncate<u64>(stream);
                     var known = false;
+                    var over = false;
+                    var unread: usize = 0;
                     match (links.getMut(key)) {
                         Some(l) => {
                             known = true;
-                            alloc(l.backlog.extend(buffer.view()[0..n]))?;
-                            deliver(l)?;
+                            l.received += n as u64;
+                            if (l.received > server.limits.maxBodyBytes) {
+                                // More than the limit arrived (no content-length, or a wrong one): reset (F33).
+                                over = true;
+                                unread = l.backlog.length;
+                            } else {
+                                alloc(l.backlog.extend(buffer.view()[0..n]))?;
+                                deliver(l)?;
+                            }
                         }
                         null => {}
                     }
-                    if (!known) {
+                    if (over) {
+                        let _ = link.stopReading(stream, h3RequestCancelled());
+                        let _ = link.resetStream(stream, h3RequestCancelled());
+                        h3.shutdownWrite(stream);
+                        endLink(links, stream);
+                        link.consume(stream, (n + unread) as u64); // the credit of what is dropped
+                    } else if (!known) {
                         link.consume(stream, n as u64); // a request already done: its credit comes back at once
                     }
                 }
@@ -513,6 +541,7 @@ fn startRequest(
         acks: acks,
         reset: reset,
         backlog: Vector<u8>.create(),
+        received: 0,
         ended: !hasBody,
         endSent: false,
         trailers: Vector<HeaderBlock>.create(),
@@ -688,6 +717,23 @@ fn crashed(
     }
     endLink(links, stream);
     return Ok();
+}
+
+/// The request's declared `content-length`; 0 when there is none or it is not a number.
+fn declaredLength(head: borrow HeaderBlock) -> u64 {
+    for (i in 0..head.count()) {
+        if (named(head.name(i), "content-length")) {
+            var n: u64 = 0;
+            for (b in head.value(i)) {
+                if (b < 48 || b > 57 || n > 0x0CCCCCCCCCCCCCCC) {
+                    return 0;
+                }
+                n = n * 10 + (b - 48) as u64;
+            }
+            return n;
+        }
+    }
+    return 0;
 }
 
 fn refuse(h3: borrow mut H3Connection, link: borrow mut QuicLink, links: borrow mut HashMap<u64, Link>, stream: i64) {
