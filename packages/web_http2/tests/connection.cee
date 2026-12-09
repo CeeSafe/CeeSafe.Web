@@ -484,8 +484,14 @@ fn header_blocks_rfc9113_6_10() -> Result<void, TestFailure> {
 @test
 fn flow_control_rfc9113_6_9() -> Result<void, TestFailure> {
     let get = getBlock("/")?;
-    // The stream's window is 65535: 65536 bytes overflow it (§6.9.1), a stream error.
-    var c = server()?;
+    // A stream's window of 65535 (announced here as such): 65536 bytes overflow it (§6.9.1), a stream error.
+    var small = H2Settings.server(16384);
+    small.initialWindowSize = 65535;
+    var c = match (H2Connection.create(small, H2Guards.defaults(16384))) {
+        Ok(made) => made,
+        Err(_) => { return Err(TestFailure.create("a connection")); },
+    };
+    grew(c.start(1048576))?;
     var bytes = Vector<u8>.create();
     preface(mut bytes)?;
     frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders(), 1, get.view())?;
@@ -952,4 +958,14 @@ fn client_stream_limit_and_goaway_rfc9113_5_1_2() -> Result<void, TestFailure> {
         Err(code) => { return Check.equalU64(ErrorCodes.refusedStream() as u64, code as u64); }
         Ok(_) => { return Check.fail("after GOAWAY"); }
     }
+}
+
+@test
+fn the_server_grants_uploads_large_windows() -> Result<void, TestFailure> {
+    // Web ADR 0032: at 65,535 a stream's upload moved at 64 KiB a round trip (15 MB took a minute at 180 ms).
+    let settings = H2Settings.server(16384);
+    if (settings.initialWindowSize != 1048576) {
+        return Err(TestFailure.create("a stream's window is 1 MiB"));
+    }
+    return Ok();
 }

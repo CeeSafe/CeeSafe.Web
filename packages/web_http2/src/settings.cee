@@ -26,12 +26,13 @@ public struct H2Settings {
         maxHeaderListSize: 0xFFFFFFFF,
     };
 
-    /// What the server announces (Web ADR 0011 §3.3), with `maxHeaderListSize` from the server's limits.
+    /// What the server announces (Web ADR 0011 §3.3, Web ADR 0032), with `maxHeaderListSize` from the server's
+    /// limits. Each stream's window is 1 MiB: at 65,535 an upload moved at 64 KiB a round trip.
     public fn server(maxHeaderListSize: u32) -> H2Settings => H2Settings {
         headerTableSize: 4096,
         enablePush: false,
         maxConcurrentStreams: 100,
-        initialWindowSize: 65535,
+        initialWindowSize: 1048576,
         maxFrameSize: 16384,
         maxHeaderListSize: maxHeaderListSize,
     };
