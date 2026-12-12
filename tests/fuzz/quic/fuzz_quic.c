@@ -765,7 +765,9 @@ static int client_new(int from) {
     cl_from = -1;
     if (from >= 0) {
         int32_t r = qs_resume(cl.c, tickets[from].b, tickets[from].len);
-        if (r < -1 || r > 1 || (fz_fail_at == 0 && r != server_early)) {
+        /* 0-RTT exactly when the server allows it, unless an allocation failed or protection is null: then a flipped
+           byte (step's case 2) can reach the server's NewSessionTicket unseen, and drop its early_data extension. */
+        if (r < -1 || r > 1 || (fz_fail_at == 0 && !fz_null && r != server_early)) {
             broken("qs_resume on a ticket of qs_ticket's", r, server_early);
         }
         if (r >= 0) {
