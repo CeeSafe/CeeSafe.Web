@@ -392,7 +392,11 @@ fn wellFormed(head: borrow HeaderBlock) -> bool {
 /// of events and frames out, for invariant 1.
 fn run(input: Slice<u8>, rng: borrow mut Rng, whole: bool, log: borrow mut Vector<u8>, seen: borrow mut Seen) {
     let connectionWindow: u32 = 1048576;
-    var engine = match (H2Connection.create(H2Settings.server(16384), H2Guards.defaults(16384))) {
+    // A stream's window of 65 535, announced here as such: H2Settings.server's 1 MiB (Web ADR 0032) would leave the
+    // inputs' bodies past the window (invariant 5) far inside it.
+    var settings = H2Settings.server(16384);
+    settings.initialWindowSize = 65535;
+    var engine = match (H2Connection.create(settings, H2Guards.defaults(16384))) {
         Ok(e) => e,
         Err(_) => { return; },
     };
