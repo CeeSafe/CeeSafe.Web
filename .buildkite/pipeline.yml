@@ -1,0 +1,33 @@
+# CeeSafe.Web on macOS arm64, on Buildkite's hosted Macs, as CeeSafe's own pipeline: a run that does not wait for one of
+# GitHub's Macs. It runs beside .github/workflows/ci.yml, which keeps every system and gates pull requests. What runs is
+# tools/ci_macos.sh, which any Mac can run. No secret is used.
+#
+# A hosted Mac's minutes are metered, so a push to main or a release/ branch runs the tests; the sanitizers and the two
+# sweeps, the long part (about 68 minutes on GitHub's macos-15), run for a version tag, or in a build started by hand
+# with SWEEPS=1 in its environment.
+steps:
+  - label: "macOS arm64: the tests"
+    if: build.tag =~ /^v[0-9]/ || build.branch == "main" || build.branch =~ /^release\// || build.source == "ui" || build.source == "api"
+    command: "sh tools/ci_macos.sh tests"
+    agents:
+      queue: "macos-26-medium"
+    timeout_in_minutes: 60
+    artifact_paths:
+      - "out/ci/*.log"
+    retry:
+      automatic:
+        - exit_status: -1 # the agent was lost
+          limit: 1
+
+  - label: "macOS arm64: the sanitizers and the sweeps"
+    if: build.tag =~ /^v[0-9]/ || build.env("SWEEPS") == "1"
+    command: "sh tools/ci_macos.sh sweeps"
+    agents:
+      queue: "macos-26-medium"
+    timeout_in_minutes: 150
+    artifact_paths:
+      - "out/ci/*.log"
+    retry:
+      automatic:
+        - exit_status: -1 # the agent was lost
+          limit: 1
