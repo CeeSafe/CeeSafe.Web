@@ -1,10 +1,9 @@
 # Web ADR 0033 — A response head starts at 4 KiB and grows on need, up to `Limits.maxResponseFieldBytes`
 
-**Status:** Proposed 2026-12-17. Not implemented: it changes `web_http`'s API (`Limits`, `ResponseHead`, possibly
-`FieldError`) and what a connection may hold, so it waits for the owner. Raised by the Laravel port's gap list
-(`CEESAFE_GAPS.md`, "CeeSafe.Web": a response's head has a fixed 4,096 bytes for its fields). Amends Web ADR 0003
-amendment 2 (the head's buffer), within Web ADR 0001 §3.1 (buffers grow only when asked) and Web ADR 0015's "lazy and
-small buffers".
+**Status:** accepted 2026-12-17 (the owner: "Accept as proposed"): the five questions of §6 as recommended. Proposed
+the same day. Raised by the Laravel port's gap list (`CEESAFE_GAPS.md`, "CeeSafe.Web": a response's head has a fixed
+4,096 bytes for its fields). Amends Web ADR 0003 amendment 2 (the head's buffer), within Web ADR 0001 §3.1 (buffers
+grow only when asked) and Web ADR 0015's "lazy and small buffers".
 **Scope:** `web_http`'s `ResponseHead` (`response.cee`), `Limits` (`limits.cee`) and `Exchange`'s head path
 (`exchange.cee`); where the drivers make heads: `web_http1`'s `serve.cee` and `isolated.cee`, `web_http2`'s
 `serve.cee`, `web_http3`'s `server.cee`. No change to the wire format, to request limits, or to field validation.
@@ -177,3 +176,13 @@ behind it, for one) fails, though the client parsed up to `maxHeadBytes` (16 KiB
 5. **The default limit: 16 KiB?** Recommended: yes, the same as `maxHeadBytes` for requests and the client's limit
    for an upstream's head, so the proxy relays what it parsed. 8 KiB would fit one 4 KiB cookie session with its
    companions but not two large cookies; more than 16 KiB passes what common front proxies accept.
+
+## 7. Answers (the owner, 2026-12-17)
+
+| Question | Answer |
+|---|---|
+| 1. Grow on need, or a configurable fixed size? | grow on need |
+| 2. An HTTP/2 kit keeps a grown head? | yes |
+| 3. `FieldError.OutOfMemory`? | yes, a new variant |
+| 4. HTTP/1.1's `out` reserved for a larger head? | yes |
+| 5. 16 KiB by default? | yes |
