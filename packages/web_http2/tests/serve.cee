@@ -331,6 +331,30 @@ impl Application for Site {
             exchange.setStatus(Status.noContent());
             return await exchange.write(body.view());
         }
+        // Web ADR 0034: fields and 10 bytes, then `restart` and a 404 with "missing"; `/restart-flushed` flushes
+        // first, so `restart` is false and the response goes on. "refused" if `restart` was otherwise.
+        if (Ascii.equals(path.bytes(), "/restart") || Ascii.equals(path.bytes(), "/restart-flushed")) {
+            exchange.header("set-cookie", "a=1".bytes())?;
+            exchange.header("content-type", "text/html".bytes())?;
+            exchange.header("vary", "accept".bytes())?;
+            exchange.header("etag", "\"x\"".bytes())?;
+            exchange.header("cache-control", "max-age=60".bytes())?;
+            exchange.setStatus(Status.created());
+            exchange.setContentLength(10);
+            await exchange.write("01234".bytes())?;
+            if (Ascii.equals(path.bytes(), "/restart-flushed")) {
+                await exchange.flush()?;
+                if (exchange.restart()) {
+                    return await exchange.write("refused".bytes());
+                }
+                return await exchange.write("56789".bytes());
+            }
+            await exchange.write("56789".bytes())?;
+            if (!exchange.restart()) {
+                return await exchange.send(Status.ok(), "refused".bytes());
+            }
+            return await exchange.send(Status.notFound(), "missing".bytes());
+        }
         // Web ADR 0033: 16 fields of 1,024 bytes ("x-NN: " and 1,016 bytes of '|', which Huffman coding would
         // lengthen, so HPACK sends them raw), exactly the default limit; `/fields-over` adds a 17th, refused.
         if (Ascii.equals(path.bytes(), "/fields16k") || Ascii.equals(path.bytes(), "/fields-over")) {
@@ -934,4 +958,61 @@ async fn a_head_of_16_kib_is_sent_with_a_continuation() -> Result<void, TestFail
     Check.equalBytes("ok".bytes(), body.view())?;
     Check.isTrue(status3, "stream 3, past the limit, is a 500")?;
     return Ok();
+}
+
+/// Web ADR 0034 over HTTP/2: after `restart` the stream's head is 404 with `set-cookie` and `vary` but none of the
+/// content's fields, and its body "missing"; a stream that flushed keeps its 201 and its body.
+@test
+async fn restart_over_http2() -> Result<void, TestFailure> {
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let a = getBlock("/restart")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, a.view())?;
+    let out = await served(bytes, 300)?;
+    var decoder = match (HpackDecoder.create(4096, 65536)) {
+        Ok(d) => d,
+        Err(_) => { return Err(TestFailure.create("a decoder")); },
+    };
+    var seen = Vector<u8>.create();
+    let all = out.view();
+    var at: usize = 0;
+    var heads: usize = 0;
+    while (at + 9 <= all.length) {
+        let h = Frames.parseHeader(all[at..]) ?? { return Err(TestFailure.create("a frame")); };
+        let p = all[at + 9..at + 9 + h.length as usize];
+        at += 9 + h.length as usize;
+        if (h.kind != FrameTypes.headers() || h.stream != 1) {
+            continue;
+        }
+        heads += 1;
+        var fields = HeaderBlock.create();
+        match (decoder.decode(p, mut fields)) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("a response head")); }
+        }
+        for (i in 0..fields.count()) {
+            let n = fields.name(i);
+            if (Ascii.equals(n, "date")) {
+                continue;
+            }
+            grew(seen.extend(n))?;
+            append(mut seen, "=")?;
+            grew(seen.extend(fields.value(i)))?;
+            append(mut seen, ";")?;
+        }
+    }
+    Check.equalU64(1, heads as u64)?;
+    Check.equalBytes(":status=404;set-cookie=a=1;vary=accept;content-length=7;".bytes(), seen.view())?;
+    let body = dataOf(out, 1)?;
+    Check.equalBytes("missing".bytes(), body.view())?;
+
+    var more = Vector<u8>.create();
+    preface(mut more)?;
+    let b = getBlock("/restart-flushed")?;
+    frame(mut more, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, b.view())?;
+    let flushed = await served(more, 300)?;
+    let log = frames(flushed)?;
+    Check.isTrue(contains(log.view(), "headers 1 f4 201"), "the 201 left with the flush")?;
+    let rest = dataOf(flushed, 1)?;
+    return Check.equalBytes("0123456789".bytes(), rest.view());
 }

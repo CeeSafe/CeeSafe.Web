@@ -1,0 +1,91 @@
+// `Exchange.restart` (Web ADR 0034) over HTTP/1.1, plain and isolated. Expected bytes are written out from RFC 9112
+// and the test application's `/restart*` routes (driver_support.cee): of the fields set, `set-cookie` and `vary` stay,
+// `content-type`, `etag` and `cache-control` go, with the body, the declared length, the trailer and the status.
+import web_core;
+import web_http;
+
+const RESTARTED: StringView = "HTTP/1.1 404 Not Found\r\nset-cookie: a=1\r\nvary: accept\r\nx-hook: 1\r\ncontent-length: 7\r\n\r\nmissing";
+const NEXT: StringView = "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 3\r\n\r\n/b:";
+
+fn twice(first: StringView, second: StringView) -> Result<Vector<u8>, TestFailure> {
+    var v = Vector<u8>.create();
+    for (b in first.bytes()) {
+        match (v.push(b)) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("bytes")); }
+        }
+    }
+    for (b in second.bytes()) {
+        match (v.push(b)) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("bytes")); }
+        }
+    }
+    return Ok(v);
+}
+
+async fn restartedBoth(path: StringView) -> Result<void, TestFailure> {
+    var text = Vector<u8>.create();
+    for (part in ["GET ", path, " HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n"]) {
+        for (b in part.bytes()) {
+            match (text.push(b)) {
+                Ok() => {}
+                Err(_) => { return Err(TestFailure.create("bytes")); }
+            }
+        }
+    }
+    let request = StringView.fromUtf8(text.view()) ?? { return Err(TestFailure.create("text")); };
+    let expected = twice(RESTARTED, NEXT)?;
+    let s = await run(request, 4096, quiet())?;
+    Check.equalBytes(expected.view(), s.output.view())?;
+    let i = await runIsolated(request, 4096, quiet())?;
+    Check.equalBytes(expected.view(), i.script.output.view())?;
+    return Check.equalU64(0, i.trapped);
+}
+
+@test
+async fn restart_drops_the_content_and_keeps_the_cookie() -> Result<void, TestFailure> {
+    await restartedBoth("/restart")?;
+    // one byte at a time too
+    let s = await run("GET /restart HTTP/1.1\r\nHost: x\r\n\r\n", 1, quiet())?;
+    same(RESTARTED, s.output)?;
+    return Ok();
+}
+
+@test
+async fn restart_drops_a_buffered_body() -> Result<void, TestFailure> {
+    return await restartedBoth("/restart-pending");
+}
+
+/// A first write past the write buffer is gathered over HTTP/1.1 (Web ADR 0026), so `restart` drops it; an isolated
+/// request relays it at once, head first, so there `restart` is false and the response goes on ("refused").
+@test
+async fn restart_drops_a_gathered_body() -> Result<void, TestFailure> {
+    let text = "GET /restart-large HTTP/1.1\r\nHost: x\r\n\r\n";
+    let s = await run(text, 4096, quiet())?;
+    same(RESTARTED, s.output)?;
+    let i = await runIsolated(text, 4096, quiet())?;
+    let out = i.script.output.view();
+    let head = "HTTP/1.1 201 Created\r\nset-cookie: a=1\r\ncontent-type: text/html\r\n";
+    Check.isTrue(out.length > 20000, "the 20,000 bytes went out")?;
+    Check.equalBytes(head.bytes(), out[0..head.length])?;
+    let end = "xxrefused\r\n0\r\n\r\n"; // the relay's last chunk: the 20,000 bytes' tail, then "refused"
+    return Check.equalBytes(end.bytes(), out[out.length - end.length..]);
+}
+
+@test
+async fn restart_drops_a_kept_shared_piece() -> Result<void, TestFailure> {
+    return await restartedBoth("/restart-shared");
+}
+
+/// After a flush the head has left: `restart` is false, changes nothing, and the response goes on as today.
+@test
+async fn restart_after_the_head_is_false() -> Result<void, TestFailure> {
+    let expected = "HTTP/1.1 201 Created\r\nset-cookie: a=1\r\nContent-Type: text/html\r\nvary: accept\r\netag: \"x\"\r\ncache-control: max-age=60\r\nx-hook: 1\r\ntransfer-encoding: chunked\r\n\r\n5\r\nearly\r\n4\r\nlate\r\n0\r\n\r\n";
+    let s = await run("GET /restart-flushed HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    same(expected, s.output)?;
+    // an isolated request's head is relayed with its names in lower case
+    let lowered = "HTTP/1.1 201 Created\r\nset-cookie: a=1\r\ncontent-type: text/html\r\nvary: accept\r\netag: \"x\"\r\ncache-control: max-age=60\r\nx-hook: 1\r\ntransfer-encoding: chunked\r\n\r\n5\r\nearly\r\n4\r\nlate\r\n0\r\n\r\n";
+    let i = await runIsolated("GET /restart-flushed HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    return same(lowered, i.script.output);
+}

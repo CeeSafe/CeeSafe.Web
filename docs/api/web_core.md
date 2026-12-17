@@ -128,6 +128,15 @@ public fn truncate(borrow mut this, length: usize)
 Keeps only the first `length` readable bytes, forgetting those written after them (to undo a partial write of
 several appends). A `length` at or past the readable length changes nothing.
 
+### OwnedBuffer.removeRange
+
+```ceesafe
+public fn removeRange(borrow mut this, at: usize, n: usize)
+```
+
+Removes `n` readable bytes from offset `at` of the readable bytes, moving those after them down, in place (no
+allocation; Web ADR 0034 §2.2). A range past the readable bytes is cut at their end.
+
 ### OwnedBuffer.clear
 
 ```ceesafe

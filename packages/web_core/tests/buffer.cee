@@ -143,3 +143,23 @@ fn owned_buffer_reserve_keeps_the_readable_bytes() -> Result<void, TestFailure> 
     Check.equalBytes("xyz".bytes(), z.readable())?;
     return Ok();
 }
+
+/// `removeRange` (Web ADR 0034 §2.2): bytes cut from the readable window in place, with a consumed start.
+@test
+fn owned_buffer_remove_range() -> Result<void, TestFailure> {
+    var b = alloc(OwnedBuffer.create(16))?;
+    Check.isTrue(bufferOk(b.append("xxabcdefgh".bytes())), "append")?;
+    Check.isTrue(bufferOk(b.consume(2)), "consume 2")?;
+    b.removeRange(2, 3); // "ab|cde|fgh"
+    Check.equalBytes("abfgh".bytes(), b.readable())?;
+    b.removeRange(0, 1);
+    Check.equalBytes("bfgh".bytes(), b.readable())?;
+    b.removeRange(3, 10); // cut at the end
+    Check.equalBytes("bfg".bytes(), b.readable())?;
+    b.removeRange(3, 1); // past the end: nothing
+    b.removeRange(1, 0);
+    Check.equalBytes("bfg".bytes(), b.readable())?;
+    b.removeRange(0, 3);
+    Check.isTrue(b.isEmpty(), "all removed")?;
+    return Ok();
+}

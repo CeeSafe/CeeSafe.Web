@@ -528,6 +528,27 @@ public struct Exchange<region r> {
         }
     }
 
+    /// Starts the response again, if its head has not been sent (Web ADR 0034): drops the body bytes it holds unsent
+    /// (buffered, gathered or kept), a declared length, its trailers, and its representation fields (`content-type`,
+    /// `content-length`, `content-encoding`, `content-language`, `content-location`, `content-range`, `etag`,
+    /// `last-modified`, `cache-control`, `expires`); the status goes back to 200; the other fields stay, and so does a
+    /// request to close the connection. True then; false, and nothing changed, once the head was sent (or the
+    /// response finished, or the exchange switched protocols).
+    public fn restart(borrow mut this) -> bool {
+        if (this.sent || this.done || this.upgraded) {
+            return false;
+        }
+        this.dropKept();
+        this.responseTrailers.clear();
+        this.written = 0;
+        this.streaming = false;
+        this.framing = ResponseFraming.NoContent;
+        let _ = this.response.removeNamed(RESTART_DROPS[..]);
+        this.response.dropContentLength();
+        this.response.setStatus(Status.ok()); // a request to close the connection stays (§6, question 4)
+        return true;
+    }
+
     /// Declares the body's length, so it is sent with Content-Length even when it outgrows the buffer.
     public fn setContentLength(borrow mut this, n: u64) {
         if (!this.sent) {
@@ -1676,3 +1697,18 @@ fn netGrown(r: Result<void, NetError>) -> Result<void, AllocError> {
 /// More than an HTTP/1.1 head adds to its fields: the status line (a reason of at most 64 bytes), `date`,
 /// `content-length` or `transfer-encoding`, `connection: close` and the final CRLF (Web ADR 0033 §2.4).
 const HEAD_EXTRA_BYTES: usize = 256;
+
+/// The fields `restart` drops (Web ADR 0034 §2.1): those that describe the representation no longer sent (RFC 9110
+/// §8, §8.8, §14.4), and the caching fields meant for it (RFC 9111 §5.2, §5.3).
+static RESTART_DROPS: [StringView; 10] = [
+    "content-type",
+    "content-length",
+    "content-encoding",
+    "content-language",
+    "content-location",
+    "content-range",
+    "etag",
+    "last-modified",
+    "cache-control",
+    "expires",
+];

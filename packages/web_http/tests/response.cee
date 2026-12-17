@@ -329,3 +329,31 @@ fn response_head_grows_by_doubling() -> Result<void, TestFailure> {
     Check.equalU64(1000, g.capacity() as u64)?; // twice is 1222, the limit 1000
     return Ok();
 }
+
+// ResponseHead.removeNamed (Web ADR 0034 §2.2): every field of each name, any case, in place; the others in order.
+@test
+fn response_head_remove_named() -> Result<void, TestFailure> {
+    var h = match (ResponseHead.create(512)) {
+        Ok(v) => v,
+        Err(_) => { return Err(TestFailure.create("a head")); },
+    };
+    let added = h.add("Content-Type", "text/html".bytes()).isOk() && h.add("set-cookie", "a=1".bytes()).isOk() &&
+        h.add("content", "x".bytes()).isOk() && h.add("ETag", "\"x\"".bytes()).isOk() &&
+        h.add("set-cookie", "b=2".bytes()).isOk() && h.add("content-type", "again".bytes()).isOk() &&
+        h.add("vary", "accept".bytes()).isOk();
+    Check.isTrue(added, "the fields are added")?;
+    let names = ["content-type", "etag"];
+    Check.equalU64(3, h.removeNamed(names[..]) as u64)?;
+    Check.equalBytes("set-cookie: a=1\r\ncontent: x\r\nset-cookie: b=2\r\nvary: accept\r\n".bytes(), h.fieldBytes())?;
+    let none = ["cont", "set-cookies"];
+    Check.equalU64(0, h.removeNamed(none[..]) as u64)?;
+    let last = ["vary"];
+    Check.equalU64(1, h.removeNamed(last[..]) as u64)?;
+    Check.equalBytes("set-cookie: a=1\r\ncontent: x\r\nset-cookie: b=2\r\n".bytes(), h.fieldBytes())?;
+    let all = ["set-cookie", "content"];
+    Check.equalU64(3, h.removeNamed(all[..]) as u64)?;
+    Check.equalU64(0, h.fieldBytes().length as u64)?;
+    // room comes back
+    Check.equalU64(508, h.room() as u64)?;
+    return Ok();
+}

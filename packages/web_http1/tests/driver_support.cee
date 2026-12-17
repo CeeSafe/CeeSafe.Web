@@ -255,6 +255,51 @@ impl Application for App {
             }
             return await exchange.send(Status.ok(), "ok".bytes());
         }
+        // Web ADR 0034: fields and a body set, then `restart` and a 404 with "missing". `/restart` writes 10 bytes and
+        // a trailer; `/restart-pending` 16,000 (under the write buffer); `/restart-large` one write of 20,000 (past
+        // it: gathered over HTTP/1.1, Web ADR 0026; relayed at once by an isolated request); `/restart-shared` a 16 KiB shared piece (kept, Web ADR 0030); `/restart-flushed` flushes first, so
+        // `restart` is false and the response goes on. Each answers "refused" if `restart` was not as expected.
+        if (Ascii.equals(p, "/restart") || Ascii.equals(p, "/restart-pending") || Ascii.equals(p, "/restart-large") ||
+            Ascii.equals(p, "/restart-shared") || Ascii.equals(p, "/restart-flushed")) {
+            exchange.header("set-cookie", "a=1".bytes())?;
+            exchange.header("Content-Type", "text/html".bytes())?;
+            exchange.header("vary", "accept".bytes())?;
+            exchange.header("etag", "\"x\"".bytes())?;
+            exchange.header("cache-control", "max-age=60".bytes())?;
+            exchange.setStatus(Status.created());
+            if (Ascii.equals(p, "/restart")) {
+                exchange.setContentLength(10);
+                await exchange.write("0123456789".bytes())?;
+                exchange.trailer("x-t", "1".bytes())?;
+            } else if (Ascii.equals(p, "/restart-pending")) {
+                let block = [120u8; 16000];
+                await exchange.write(block[..])?;
+            } else if (Ascii.equals(p, "/restart-large")) {
+                let block = [120u8; 20000];
+                await exchange.write(block[..])?;
+            } else if (Ascii.equals(p, "/restart-shared")) {
+                var bytes = Vector<u8>.create();
+                for (i in 0..16384) {
+                    grownTest(bytes.push(120))?;
+                }
+                let piece = match (Arc.create(bytes)) {
+                    Ok(a) => a,
+                    Err(_) => { return Err(HandlerError.Internal); },
+                };
+                await exchange.writeShared(piece)?;
+            } else {
+                await exchange.write("early".bytes())?;
+                await exchange.flush()?;
+                if (exchange.restart()) {
+                    return await exchange.write("refused".bytes());
+                }
+                return await exchange.write("late".bytes());
+            }
+            if (!exchange.restart()) {
+                return await exchange.write("refused".bytes());
+            }
+            return await exchange.send(Status.notFound(), "missing".bytes());
+        }
         if (Ascii.equals(p, "/fail")) {
             return Err(HandlerError.Status(Status.notFound()));
         }

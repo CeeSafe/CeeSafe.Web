@@ -147,3 +147,45 @@ from RFC 9112, RFC 9113 and the test applications' routes:
 | 3. Drop `cache-control` and `expires`? | yes |
 | 4. Keep a `closeConnection()` request? | yes |
 | 5. The same on HTTP/2, HTTP/3 and isolated HTTP/1.1? | yes |
+
+## 8. Implementation and runs (2026-12-17)
+
+Implemented as §2 decided, on branch `claude/laravel-gaps`, with one addition below the API it names:
+
+- `web_http`: `Exchange.restart` (`!sent && !done && !upgraded`; `dropKept` empties `gathered`, `pending` and `kept`;
+  the trailers, `written`, `streaming` and the framing reset; the fields of §2.1, `RESTART_DROPS`, removed; the declared
+  length dropped through a package-private `ResponseHead.dropContentLength`; status 200; a `closeConnection()`
+  request kept). `ResponseHead.removeNamed(names: Slice<StringView>) -> usize`, public.
+- **Addition:** `web_core`'s `OwnedBuffer.removeRange(at, n)`, public: it moves the bytes after a removed field down
+  in place, so `removeNamed` allocates nothing (§2.1's "no allocation"). `OwnedBuffer` had no other way to remove
+  bytes from the middle of its readable window.
+- `docs/api/web_core.md` and `docs/api/web_http.md` rewritten (`tools/api_check.py --write`).
+
+**What the tests found about §2.1's "when it may":** over HTTP/1.1 a first write at least as large as the write buffer
+is gathered (Web ADR 0026) when gathering is on, so the head is still unsent and `restart` drops it; an isolated
+request's exchange (`relayed`) does not gather, relays such a write at once with its head, and `restart` is then
+false. Both are as §2.1 says (true until the head is sent); §5's "one that wrote `pending`'s capacity" is tested as
+these two cases.
+
+**Tests added:** `web_core`'s `owned_buffer_remove_range`; `web_http`'s `response_head_remove_named`; `web_http1`'s
+`tests/restart.cee`: `restart_drops_the_content_and_keeps_the_cookie` (fields, 10 bytes with a declared length, a
+trailer, status 201; then 404 "missing", exact bytes, the next pipelined request answered; plain at read sizes 4096
+and 1, and isolated), `restart_drops_a_buffered_body` (16,000 bytes in `pending`), `restart_drops_a_gathered_body`
+(20,000 bytes: dropped plain; false and sent when isolated), `restart_drops_a_kept_shared_piece` (`writeShared`, Web
+ADR 0030), `restart_after_the_head_is_false` (a flush first: the 201 and its body as today, plain and isolated);
+`web_http2`'s `restart_over_http2` (the head decoded: `:status 404`, `set-cookie`, `vary`, `content-length: 7`, no
+other field but `date`; body "missing"; a stream that flushed: `restart` false, 201 and its 10 bytes).
+
+**Runs** (2026-12-17, Linux x86_64, 4 shared cores, released ceesafec 0.95.102, clang, `--cflag -O0`):
+
+| Command | Result |
+|---|---|
+| `ceesafec test` (native) in `web_core`, `web_http`, `web_http1`, `web_http2`, `web_proxy`, `web_server`, `web_static`, `web_sse`, `web_ws`, `web_client` | 30, 30, 52, 75, 32, 29, 17, 7, 26, 24 passed; 0 failed |
+| `--sweep alloc` on the new tests: `web_http1` `restart` (5 tests), `web_http2` `restart`, `web_core` `remove_range`, `web_http` `remove_named` | 467, 164, 1, 1 sweep runs; 0 failures (the first run found 17 in the test's own slicing of a short output under a failed allocation, fixed in the test) |
+| `--sweep cancel` on `web_http1`'s `restart` tests | 131 sweep runs; 0 failures |
+| `check_layers.py`, `api_check.py`, `check`, `fmt --check`, `doc --missing` | clean; `web_http3` checks |
+
+**Not run here:** `web_http3`'s tests and an HTTP/3 `restart` test (this machine's OpenSSL is 3.0.13; `web_quic` needs
+3.5): an HTTP/3 stream's exchange takes the same `multiplexed` path as HTTP/2's, but that is not tested. Python's `h2`
+was not used for this ADR's HTTP/2 test (the package's own HPACK decoder reads the head); interpreter runs and the
+full `run_tests.py` sweeps were not run. Left to CI.

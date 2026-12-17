@@ -561,6 +561,19 @@ public fn header(borrow mut this, name: StringView, value: Slice<u8>) -> Result<
 Adds a response field. `Internal` for a bad name or value, a framing field, or no room; after the head was
 sent, `Internal` too.
 
+### Exchange.restart
+
+```ceesafe
+public fn restart(borrow mut this) -> bool
+```
+
+Starts the response again, if its head has not been sent (Web ADR 0034): drops the body bytes it holds unsent
+(buffered, gathered or kept), a declared length, its trailers, and its representation fields (`content-type`,
+`content-length`, `content-encoding`, `content-language`, `content-location`, `content-range`, `etag`,
+`last-modified`, `cache-control`, `expires`); the status goes back to 200; the other fields stay, and so does a
+request to close the connection. True then; false, and nothing changed, once the head was sent (or the
+response finished, or the exchange switched protocols).
+
 ### Exchange.setContentLength
 
 ```ceesafe
@@ -1403,6 +1416,15 @@ public fn has(borrow this, name: StringView) -> bool
 ```
 
 Whether a field named `name` (lower case) was added.
+
+### ResponseHead.removeNamed
+
+```ceesafe
+public fn removeNamed(borrow mut this, names: Slice<StringView>) -> usize
+```
+
+Removes every field whose name is one of `names` (lower case, compared without case), keeping the others in
+their order, in place (Web ADR 0034 §2.2). The number removed.
 
 ### ResponseHead.fieldBytes
 

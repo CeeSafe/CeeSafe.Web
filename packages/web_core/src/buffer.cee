@@ -100,6 +100,22 @@ public struct OwnedBuffer {
         }
     }
 
+    /// Removes `n` readable bytes from offset `at` of the readable bytes, moving those after them down, in place (no
+    /// allocation; Web ADR 0034 §2.2). A range past the readable bytes is cut at their end.
+    public fn removeRange(borrow mut this, at: usize, n: usize) {
+        let length = this.end - this.start;
+        if (at >= length || n == 0) {
+            return;
+        }
+        let cut = if (n > length - at) length - at else n;
+        let from = this.start + at;
+        let rest = this.end - (from + cut);
+        for (i in 0..rest) {
+            this.data[from + i] = this.data[from + cut + i]; // forward copy: the destination is before the source
+        }
+        this.end -= cut;
+    }
+
     /// Forgets every readable byte.
     public fn clear(borrow mut this) {
         this.start = 0;

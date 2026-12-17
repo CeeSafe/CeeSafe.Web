@@ -154,12 +154,58 @@ public struct ResponseHead {
         return false;
     }
 
+    /// Removes every field whose name is one of `names` (lower case, compared without case), keeping the others in
+    /// their order, in place (Web ADR 0034 §2.2). The number removed.
+    public fn removeNamed(borrow mut this, names: Slice<StringView>) -> usize {
+        var removed: usize = 0;
+        var start: usize = 0;
+        while (start < this.fields.length()) {
+            // `add` wrote each line as "name: value\r\n": the name a token, the value free of LF.
+            var end = this.fields.length();
+            var colon = end;
+            var named = false;
+            {
+                let f = this.fields.readable();
+                let line = f[start..];
+                match (line.indexOfByte(10)) {
+                    Some(k) => { end = start + k + 1; }
+                    null => {}
+                }
+                match (line.indexOfByte(58)) {
+                    Some(k) => { colon = k; }
+                    null => {}
+                }
+                if (start + colon < end) {
+                    let name = line[..colon];
+                    for (n in names) {
+                        if (Ascii.equalsIgnoringCase(name, n)) {
+                            named = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (named) {
+                this.fields.removeRange(start, end - start);
+                removed += 1;
+            } else {
+                start = end;
+            }
+        }
+        return removed;
+    }
+
     /// The fields as they will be sent: "name: value\r\n" each.
     public fn fieldBytes(borrow this) -> Slice<u8> => this.fields.readable();
 
     /// Declares the body's length, so the writer sends Content-Length instead of chunking.
     public fn setContentLength(borrow mut this, n: u64) {
         this.length = Some(n);
+    }
+
+    /// Forgets a declared length (Web ADR 0034).
+    fn dropContentLength(borrow mut this) {
+        this.length = null;
     }
 
     /// The declared length, if any.
