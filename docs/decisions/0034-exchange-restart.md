@@ -1,10 +1,9 @@
 # Web ADR 0034 — `Exchange.restart`: an unsent response started again, keeping its fields but its content's
 
-**Status:** Proposed 2026-12-17. Not implemented: it adds a public method to `web_http`'s `Exchange` (and one to
-`ResponseHead`), so it waits for the owner. Asked for by httpserver's ADR 0001 §2.3.1 (accepted by its owner
-2026-12-17, its question 5: "ask CeeSafe.Web for `Exchange.restart`"), for the Laravel port's gap "an error reply
-(`exchange.respondError`) starts from empty headers, so what a handler or middleware set is lost"
-(`CEESAFE_GAPS.md`, httpserver).
+**Status:** accepted 2026-12-17 (the owner: "Accept as proposed"): the five questions of §6 as recommended. Proposed
+the same day. Asked for by httpserver's ADR 0001 §2.3.1 (accepted by its owner 2026-12-17, its question 5: "ask
+CeeSafe.Web for `Exchange.restart`"), for the Laravel port's gap "an error reply (`exchange.respondError`) starts from
+empty headers, so what a handler or middleware set is lost" (`CEESAFE_GAPS.md`, httpserver).
 **Scope:** `web_http`'s `Exchange` (`exchange.cee`, one public method) and `ResponseHead` (`response.cee`, one
 method to remove fields by name). No change to `respondError`, to the drivers, or to what is sent when no one calls
 it.
@@ -138,3 +137,13 @@ from RFC 9112, RFC 9113 and the test applications' routes:
    (a handler that saw a bad client), not the content.
 5. **The same on HTTP/2, HTTP/3 and isolated HTTP/1.1 requests?** Recommended: yes; until the head is sent nothing of
    the response has left on any of them, so the rule is the same.
+
+## 7. Answers (the owner, 2026-12-17)
+
+| Question | Answer |
+|---|---|
+| 1. `Exchange.restart`, rather than changing `respondError`? | yes |
+| 2. A fixed list, with `ResponseHead.removeNamed` public? | yes |
+| 3. Drop `cache-control` and `expires`? | yes |
+| 4. Keep a `closeConnection()` request? | yes |
+| 5. The same on HTTP/2, HTTP/3 and isolated HTTP/1.1? | yes |
