@@ -78,7 +78,7 @@ fn makeKit(limits: borrow Limits) -> Result<RequestKit, NetError> {
     let carry = buffer(16)?;
     let out = buffer(16)?;
     let pending = buffer(limits.writeBufferBytes)?;
-    let response = match (ResponseHead.create(RESPONSE_HEAD_BYTES)) {
+    let response = match (ResponseHead.growing(RESPONSE_HEAD_BYTES, limits.maxResponseFieldBytes)) {
         Ok(h) => h,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };
@@ -96,10 +96,11 @@ fn makeKit(limits: borrow Limits) -> Result<RequestKit, NetError> {
 /// The bytes of `kit`'s buffers, as their capacities: what a request that crashes keeps of it, which the connection
 /// allocated, so the request's own budget does not count it unless told (`Isolation.given`, CeeSafe ADR 0290).
 fn kitBytes(kit: borrow RequestKit) -> u64 =>
-    (kit.head.capacity + kit.carry.capacity() + kit.out.capacity() + kit.pending.capacity() + RESPONSE_HEAD_BYTES +
+    (kit.head.capacity + kit.carry.capacity() + kit.out.capacity() + kit.pending.capacity() + kit.response.capacity() +
         kit.held.body.capacity) as u64;
 
-/// The room `makeKit` gives a response head.
+/// The room `makeKit` gives a response head at first; it grows on need up to `maxResponseFieldBytes` (Web ADR 0033)
+/// and a kept kit keeps it.
 const RESPONSE_HEAD_BYTES: usize = 4096;
 
 /// What a request's task needs of its connection's context, owned (an isolated task holds no loan).
@@ -178,7 +179,7 @@ async fn serveRequests(
     var out = buffer(limits.writeBufferBytes)?;
     var pending = buffer(limits.writeBufferBytes)?;
     var date = DateCache.create(limits.sendDate);
-    var response = match (ResponseHead.create(4096)) {
+    var response = match (ResponseHead.growing(RESPONSE_HEAD_BYTES, limits.maxResponseFieldBytes)) {
         Ok(h) => h,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };

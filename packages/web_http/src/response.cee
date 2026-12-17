@@ -1,6 +1,7 @@
 // The response head (Web ADR 0003 §3.5, amendment 2): a status and fields that the handler and middleware build
-// before it is sent. The connection owns one and reuses it for every response; its fields live in a buffer
-// allocated once per connection. Framing fields (Content-Length, Transfer-Encoding, Connection) are the writer's.
+// before it is sent. The connection owns one and reuses it for every response; its fields live in one buffer, which
+// starts small and is reserved up to the head's limit only when a field needs it (Web ADR 0033), and keeps what it
+// reserved. Framing fields (Content-Length, Transfer-Encoding, Connection) are the writer's.
 import web_core;
 
 /// Why a field could not be added to a response head.
@@ -11,8 +12,11 @@ public enum FieldError {
     BadValue,
     /// Content-Length, Transfer-Encoding or Connection: the writer sets these from the body and the connection.
     Reserved,
-    /// The fields would exceed the head's buffer.
+    /// The fields would exceed the head's limit.
     TooLarge,
+    /// The head could not be given room for the field: its buffer could not be reserved (Web ADR 0033 §2.2). The head
+    /// is as it was.
+    OutOfMemory,
 }
 
 /// A response's status and fields, before they are sent.
@@ -21,11 +25,55 @@ public struct ResponseHead {
     private fields: OwnedBuffer;
     private length: u64?;
     private closing: bool;
+    private most: usize;
 
-    /// A head with room for `capacity` bytes of fields ("name: value\r\n" each), status 200.
+    /// A head with room for `capacity` bytes of fields ("name: value\r\n" each), status 200. It does not grow.
     public fn create(capacity: usize) -> Result<ResponseHead, AllocError> {
         let buffer = OwnedBuffer.create(capacity)?;
-        return Ok(ResponseHead { code: Status.ok(), fields: buffer, length: null, closing: false });
+        return Ok(ResponseHead { code: Status.ok(), fields: buffer, length: null, closing: false, most: capacity });
+    }
+
+    /// A head with room for `first` bytes of fields, which grows when a field needs it, up to `limit` bytes (Web ADR
+    /// 0033): each time to twice its size, or to what the field needs if more, and never past `limit`. A `limit`
+    /// below `first` is `first`.
+    public fn growing(first: usize, limit: usize) -> Result<ResponseHead, AllocError> {
+        let buffer = OwnedBuffer.create(first)?;
+        let most = if (limit < first) first else limit;
+        return Ok(ResponseHead { code: Status.ok(), fields: buffer, length: null, closing: false, most: most });
+    }
+
+    /// The bytes the fields' buffer holds now, used or not.
+    public fn capacity(borrow this) -> usize => this.fields.capacity();
+
+    /// The most bytes of fields this head takes.
+    public fn limit(borrow this) -> usize => this.most;
+
+    /// The most bytes of a value `add` still takes, beyond its name's: the room left under the limit, less the
+    /// four bytes of ": " and CRLF. A field `name: value` fits when `name.length + value.length <= room()`.
+    public fn room(borrow this) -> usize {
+        let used = this.fields.length() + 4;
+        return if (used >= this.most) 0 else this.most - used;
+    }
+
+    /// Room for `n` more bytes: reserved if the buffer has less spare, up to the limit (Web ADR 0033 §2.2).
+    fn makeRoom(borrow mut this, n: usize) -> Result<void, FieldError> {
+        if (this.fields.spareLength() >= n) {
+            return Ok();
+        }
+        let used = this.fields.length();
+        if (n > this.most || used > this.most - n) {
+            return Err(FieldError.TooLarge);
+        }
+        let needed = used + n;
+        let twice = this.fields.capacity() * 2;
+        var size = if (twice > needed) twice else needed;
+        if (size > this.most) {
+            size = this.most;
+        }
+        match (this.fields.reserve(size)) {
+            Ok() => { return Ok(); }
+            Err(_) => { return Err(FieldError.OutOfMemory); }
+        }
     }
 
     /// Back to status 200 with no fields, for the next response.
@@ -62,9 +110,7 @@ public struct ResponseHead {
                 return Err(FieldError.BadValue);
             }
         }
-        if (this.fields.spareLength() < n.length + value.length + 4) {
-            return Err(FieldError.TooLarge);
-        }
+        this.makeRoom(n.length + value.length + 4)?;
         let colon = ": ";
         let crlf = "\r\n";
         // Room was checked above, so these appends cannot fail.
@@ -132,9 +178,7 @@ public struct ResponseHead {
     public fn upgradeTo(borrow mut this, protocol: StringView) -> Result<void, FieldError> {
         this.add("upgrade", protocol.bytes())?;
         let field = "connection: upgrade\r\n";
-        if (this.fields.spareLength() < field.length) {
-            return Err(FieldError.TooLarge);
-        }
+        this.makeRoom(field.length)?;
         match (this.fields.append(field.bytes())) {
             Ok() => { return Ok(); }
             Err(_) => { return Err(FieldError.TooLarge); }

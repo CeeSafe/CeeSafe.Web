@@ -730,3 +730,61 @@ async fn trailers_are_relayed_both_ways() -> Result<void, TestFailure> {
     Check.isTrue(has(out.view(), "\r\ntrailer: x-checksum\r\n"), "the trailer declaration is end-to-end")?;
     return Check.isTrue(has(out.view(), "\r\n5\r\nhello\r\n0\r\nx-checksum: c0ffee\r\n\r\n"), "the response's trailers");
 }
+
+/// Web ADR 0033: an upstream answer with 9 KiB of fields (two cookies of 4,096 bytes and one of 400, past the head's
+/// first 4 KiB) is relayed whole, each cookie as the upstream sent it.
+@test
+async fn an_upstream_head_past_4_kib_is_relayed() -> Result<void, TestFailure> {
+    var answer = Vector<u8>.create();
+    var lines = Vector<u8>.create();
+    put(mut answer, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n".bytes())?;
+    for (n in [4094usize, 4094, 398]) {
+        put(mut lines, "set-cookie: c=".bytes())?;
+        for (i in 0..n) {
+            put(mut lines, [97 + truncate<u8>((i + n) % 26)][..])?;
+        }
+        put(mut lines, "\r\n".bytes())?;
+    }
+    put(mut answer, lines.view())?;
+    put(mut answer, "\r\nok".bytes())?;
+    let scripts = channel<MockTransport>(2)?;
+    let upstream = match (MockTransport.create(answer.view())) {
+        Ok(m) => m,
+        Err(_) => { return Err(TestFailure.create("a mock")); },
+    };
+    queued(scripts, upstream)?;
+    let server = proxyServer(scripts, 1)?;
+    let out = await served(server, "GET /a HTTP/1.1\r\nhost: example.com\r\nconnection: close\r\n\r\n")?;
+    Check.isTrue(startsWith(out.view(), "HTTP/1.1 200 OK\r\n"), "the status")?;
+    Check.isTrue(containsBytes(out.view(), lines.view()), "the three cookies, whole and in order")?;
+    return Check.isTrue(has(out.view(), "\r\n\r\nok"), "the body");
+}
+
+fn put(out: borrow mut Vector<u8>, bytes: Slice<u8>) -> Result<void, TestFailure> {
+    for (b in bytes) {
+        match (out.push(b)) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("bytes")); }
+        }
+    }
+    return Ok();
+}
+
+fn containsBytes(hay: Slice<u8>, needle: Slice<u8>) -> bool {
+    if (needle.length > hay.length) {
+        return false;
+    }
+    for (i in 0..hay.length - needle.length + 1) {
+        var same = true;
+        for (k in 0..needle.length) {
+            if (hay[i + k] != needle[k]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return true;
+        }
+    }
+    return false;
+}

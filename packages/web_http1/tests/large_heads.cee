@@ -1,0 +1,111 @@
+// Responses whose fields pass the head's first 4 KiB (Web ADR 0033): the head grows to `maxResponseFieldBytes`, and
+// HTTP/1.1's `out` is reserved for a head larger than it. The expected bytes are written out from RFC 9112 and the
+// test application's routes (driver_support.cee): its fields in the order added, then the hook's `x-hook: 1`.
+import web_core;
+import web_http;
+
+fn put(out: borrow mut Vector<u8>, s: Slice<u8>) -> Result<void, TestFailure> {
+    for (b in s) {
+        match (out.push(b)) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("expected bytes")); }
+        }
+    }
+    return Ok();
+}
+
+/// `name: <prefix><n letters>\r\n`.
+fn line(out: borrow mut Vector<u8>, name: StringView, prefix: StringView, n: usize) -> Result<void, TestFailure> {
+    put(out, name.bytes())?;
+    put(out, ": ".bytes())?;
+    put(out, prefix.bytes())?;
+    for (i in 0..n) {
+        match (out.push(97 + truncate<u8>(i % 26))) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("expected bytes")); }
+        }
+    }
+    return put(out, "\r\n".bytes());
+}
+
+/// The answer to `/cookies`.
+fn cookies(out: borrow mut Vector<u8>) -> Result<void, TestFailure> {
+    put(out, "HTTP/1.1 200 OK\r\n".bytes())?;
+    line(out, "set-cookie", "s=", 4094)?;
+    line(out, "set-cookie", "id=", 397)?;
+    line(out, "set-cookie", "x=", 298)?;
+    return put(out, "x-hook: 1\r\ncontent-length: 2\r\n\r\nok".bytes());
+}
+
+/// The answer to `/fields16k`, and the bytes of its fields alone.
+fn fields16k(out: borrow mut Vector<u8>) -> Result<usize, TestFailure> {
+    put(out, "HTTP/1.1 200 OK\r\n".bytes())?;
+    let before = out.length;
+    let names = "x-00x-01x-02x-03x-04x-05x-06x-07x-08x-09x-10x-11x-12x-13x-14";
+    for (i in 0..15usize) {
+        line(out, names[i * 4..i * 4 + 4], "", 1016)?;
+    }
+    line(out, "x-zz", "", 1005)?;
+    put(out, "x-hook: 1\r\n".bytes())?;
+    let fields = out.length - before;
+    put(out, "content-length: 2\r\n\r\nok".bytes())?;
+    return Ok(fields);
+}
+
+@test
+async fn three_cookies_past_4_kib_are_sent_whole() -> Result<void, TestFailure> {
+    var expected = Vector<u8>.create();
+    cookies(mut expected)?;
+    for (step in [4096usize, 1000, 1]) {
+        let s = await run("GET /cookies HTTP/1.1\r\nHost: x\r\n\r\n", step, quiet())?;
+        Check.equalBytes(expected.view(), s.output.view())?;
+    }
+    // pipelined between two small responses, which keep their own heads
+    let text = "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /cookies HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n";
+    var all = Vector<u8>.create();
+    put(mut all, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 3\r\n\r\n/a:".bytes())?;
+    cookies(mut all)?;
+    put(mut all, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 3\r\n\r\n/b:".bytes())?;
+    let p = await run(text, 4096, quiet())?;
+    Check.equalBytes(all.view(), p.output.view())?;
+    let i = await runIsolated(text, 4096, quiet())?;
+    Check.equalBytes(all.view(), i.script.output.view())?;
+    Check.equalU64(0, i.trapped)?;
+    return Ok();
+}
+
+/// Exactly 16,384 bytes of fields, the default limit, with the default 16 KiB write buffer: the head is larger than
+/// `out`, which is reserved for it (Web ADR 0033 §2.4).
+@test
+async fn fields_at_the_limit_are_sent_past_the_write_buffer() -> Result<void, TestFailure> {
+    var expected = Vector<u8>.create();
+    let fields = fields16k(mut expected)?;
+    Check.equalU64(16384, fields as u64)?;
+    let limits = quiet();
+    Check.equalU64(16384, limits.writeBufferBytes as u64)?;
+    Check.equalU64(16384, limits.maxResponseFieldBytes as u64)?;
+    let s = await run("GET /fields16k HTTP/1.1\r\nHost: x\r\n\r\nGET /a HTTP/1.1\r\nHost: x\r\n\r\n", 4096, limits)?;
+    put(mut expected, "HTTP/1.1 200 OK\r\nx-hook: 1\r\ncontent-length: 3\r\n\r\n/a:".bytes())?;
+    Check.equalBytes(expected.view(), s.output.view())?;
+    var head = Vector<u8>.create();
+    fields16k(mut head)?;
+    let i = await runIsolated("GET /fields16k HTTP/1.1\r\nHost: x\r\n\r\n", 4096, limits)?;
+    Check.equalBytes(head.view(), i.script.output.view())?;
+    return Ok();
+}
+
+/// 17 fields of 1,024 bytes pass the limit at the 17th: the handler's `header` fails, and the answer is a 500 with
+/// none of its fields.
+@test
+async fn fields_past_the_limit_are_a_500() -> Result<void, TestFailure> {
+    let s = await run("GET /fields-over HTTP/1.1\r\nHost: x\r\n\r\n", 4096, quiet())?;
+    let want = "HTTP/1.1 500 Internal Server Error\r\n";
+    Check.isTrue(s.output.length >= want.length && s.output.length < 200, "a short answer")?;
+    Check.equalBytes(want.bytes(), s.output.view()[0..want.length])?;
+    // with a smaller limit, /cookies is refused the same way
+    var small = quiet();
+    small.maxResponseFieldBytes = 4096;
+    let c = await run("GET /cookies HTTP/1.1\r\nHost: x\r\n\r\n", 4096, small)?;
+    Check.equalBytes(want.bytes(), c.output.view()[0..want.length])?;
+    return Ok();
+}

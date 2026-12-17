@@ -235,6 +235,26 @@ impl Application for App {
             }
             return await exchange.send(Status.ok(), "never".bytes());
         }
+        // Web ADR 0033: a response's fields past the head's first 4 KiB. `/cookies`: three cookies of 4,096, 400 and
+        // 300 bytes of name and value. `/fields16k`: 15 fields of 1,024 bytes and one of 1,013, so that with the hook's
+        // `x-hook: 1` the fields are exactly 16,384 bytes. `/fields-over`: 17 of 1,024, which the 17th passes.
+        if (Ascii.equals(p, "/cookies")) {
+            cookie(exchange, "s=", 4094)?;
+            cookie(exchange, "id=", 397)?;
+            cookie(exchange, "x=", 298)?;
+            return await exchange.send(Status.ok(), "ok".bytes());
+        }
+        if (Ascii.equals(p, "/fields16k") || Ascii.equals(p, "/fields-over")) {
+            let over = Ascii.equals(p, "/fields-over");
+            let count: usize = if (over) 17 else 15;
+            for (i in 0..count) {
+                exchange.header(FIELD_NAMES[i * 4..i * 4 + 4], letters(1016)?.view())?;
+            }
+            if (!over) {
+                exchange.header("x-zz", letters(1005)?.view())?;
+            }
+            return await exchange.send(Status.ok(), "ok".bytes());
+        }
         if (Ascii.equals(p, "/fail")) {
             return Err(HandlerError.Status(Status.notFound()));
         }
@@ -436,4 +456,29 @@ fn grownTest(r: Result<void, AllocError>) -> Result<void, HandlerError> {
         Ok() => { return Ok(); }
         Err(_) => { return Err(HandlerError.Internal); }
     }
+}
+
+/// The names of `/fields16k`'s fields, four bytes each.
+const FIELD_NAMES: StringView = "x-00x-01x-02x-03x-04x-05x-06x-07x-08x-09x-10x-11x-12x-13x-14x-15x-16";
+
+/// `n` bytes, byte i being 'a' + i % 26.
+fn letters(n: usize) -> Result<Vector<u8>, HandlerError> {
+    var v = Vector<u8>.create();
+    for (i in 0..n) {
+        grownTest(v.push(97 + truncate<u8>(i % 26)))?;
+    }
+    return Ok(v);
+}
+
+/// Adds `set-cookie: <prefix><letters(n)>`.
+fn cookie(exchange: borrow mut Exchange, prefix: StringView, n: usize) -> Result<void, HandlerError> {
+    var value = Vector<u8>.create();
+    for (b in prefix.bytes()) {
+        grownTest(value.push(b))?;
+    }
+    let rest = letters(n)?;
+    for (b in rest.view()) {
+        grownTest(value.push(b))?;
+    }
+    return exchange.header("set-cookie", value.view());
 }

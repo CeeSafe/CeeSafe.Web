@@ -33,7 +33,7 @@ accepted ADR is changed only by an amendment, recorded in it.
 | [0025](0025-crash-resources.md) | A crashed connection's socket is closed, and a crashed request's kit counted | Accepted 2026-12-01 (implemented; needs ceesafec 0.95.41) | after v0.5 |
 | [0026](0026-streamed-writes-gathered.md) | A streamed response's large writes are gathered before they are sent | Accepted 2026-12-01 (implemented) | after v0.5 |
 | [0027](0027-h2-loop-turns.md) | A turn of the HTTP/2 serving loop is one wait, and a whole response one message | Accepted 2026-12-01 (implemented; §2.3 not kept) | after v0.5 |
-| [0033](0033-response-head-grows.md) | A response head starts at 4 KiB and grows on need, up to `Limits.maxResponseFieldBytes` | Accepted 2026-12-17 | after v0.6 |
+| [0033](0033-response-head-grows.md) | A response head starts at 4 KiB and grows on need, up to `Limits.maxResponseFieldBytes` | Accepted 2026-12-17 (implemented) | after v0.6 |
 | [0034](0034-exchange-restart.md) | `Exchange.restart`: an unsent response started again, keeping its fields but its content's | Proposed 2026-12-17 | after v0.6 |
 
 The language facts the ADRs rely on are checked by the programs in `tests/probes/` (results in its README).

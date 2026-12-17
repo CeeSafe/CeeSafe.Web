@@ -331,6 +331,20 @@ impl Application for Site {
             exchange.setStatus(Status.noContent());
             return await exchange.write(body.view());
         }
+        // Web ADR 0033: 16 fields of 1,024 bytes ("x-NN: " and 1,016 bytes of '|', which Huffman coding would
+        // lengthen, so HPACK sends them raw), exactly the default limit; `/fields-over` adds a 17th, refused.
+        if (Ascii.equals(path.bytes(), "/fields16k") || Ascii.equals(path.bytes(), "/fields-over")) {
+            let names = "x-00x-01x-02x-03x-04x-05x-06x-07x-08x-09x-10x-11x-12x-13x-14x-15x-16";
+            let count: usize = if (Ascii.equals(path.bytes(), "/fields-over")) 17 else 16;
+            var value = Vector<u8>.create();
+            for (i in 0..1016usize) {
+                listedOk(value.push(124))?;
+            }
+            for (i in 0..count) {
+                exchange.header(names[i * 4..i * 4 + 4], value.view())?;
+            }
+            return await exchange.send(Status.ok(), "ok".bytes());
+        }
         return await exchange.send(Status.ok(), "hello".bytes());
     }
 
@@ -845,4 +859,79 @@ async fn a_handler_date_is_the_only_date() -> Result<void, TestFailure> {
     let v = found.view();
     Check.isTrue(startsWith(v, "Sun, 06 Nov 1994 08:49:37 GMT;"), "the handler's date, first")?;
     return Check.equalU64(30 + 30, v.length as u64); // two heads, one date each
+}
+
+/// Web ADR 0033: a head of 16,384 bytes of fields is sent whole, as HEADERS and a CONTINUATION (its block is past the
+/// default SETTINGS_MAX_FRAME_SIZE of 16,384); one more field is a 500.
+@test
+async fn a_head_of_16_kib_is_sent_with_a_continuation() -> Result<void, TestFailure> {
+    var bytes = Vector<u8>.create();
+    preface(mut bytes)?;
+    let get = getBlock("/fields16k")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 1, get.view())?;
+    let over = getBlock("/fields-over")?;
+    frame(mut bytes, FrameTypes.headers(), FrameFlags.endHeaders() | FrameFlags.endStream(), 3, over.view())?;
+    let out = await served(bytes, 300)?;
+    // Each header block in the order sent (HPACK's table is the connection's), decoded as it ends: stream 1's is
+    // HEADERS without END_HEADERS, then CONTINUATIONs, the last with it.
+    var decoder = match (HpackDecoder.create(4096, 65536)) {
+        Ok(d) => d,
+        Err(_) => { return Err(TestFailure.create("a decoder")); },
+    };
+    var block = Vector<u8>.create();
+    var frames1: usize = 0;
+    var continued = true;
+    var custom: usize = 0;
+    var bytesOf: usize = 0;
+    var status1 = false;
+    var status3 = false;
+    let all = out.view();
+    var at: usize = 0;
+    while (at + 9 <= all.length) {
+        let h = Frames.parseHeader(all[at..]) ?? { return Err(TestFailure.create("a frame")); };
+        let p = all[at + 9..at + 9 + h.length as usize];
+        at += 9 + h.length as usize;
+        if (h.kind != FrameTypes.headers() && h.kind != FrameTypes.continuation()) {
+            continue;
+        }
+        if (h.stream == 1) {
+            if (frames1 > 0 && h.kind != FrameTypes.continuation()) {
+                continued = false;
+            }
+            frames1 += 1;
+        }
+        grew(block.extend(p))?;
+        if ((h.flags & FrameFlags.endHeaders()) == 0) {
+            continue;
+        }
+        var fields = HeaderBlock.create();
+        match (decoder.decode(block.view(), mut fields)) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("a response head")); }
+        }
+        block.clear();
+        if (h.stream == 3) {
+            status3 = Ascii.equals(fields.value(0), "500");
+            continue;
+        }
+        status1 = Ascii.equals(fields.value(0), "200");
+        for (i in 0..fields.count()) {
+            let n = fields.name(i);
+            if (n.length == 4 && n[0] == 120 && n[1] == 45) {
+                custom += 1;
+                bytesOf += n.length + fields.value(i).length + 4;
+                for (b in fields.value(i)) {
+                    Check.isTrue(b == 124, "the value as sent")?;
+                }
+            }
+        }
+    }
+    Check.isTrue(frames1 >= 2 && continued, "HEADERS, then CONTINUATIONs")?;
+    Check.isTrue(status1, ":status 200 on stream 1")?;
+    Check.equalU64(16, custom as u64)?;
+    Check.equalU64(16384, bytesOf as u64)?;
+    let body = dataOf(out, 1)?;
+    Check.equalBytes("ok".bytes(), body.view())?;
+    Check.isTrue(status3, "stream 3, past the limit, is a 500")?;
+    return Ok();
 }

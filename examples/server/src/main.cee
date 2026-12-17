@@ -7,6 +7,7 @@
 //   POST /echo          the request body back
 //   GET  /stats         how many requests the server has seen
 //   POST /stop          starts the drain
+//   GET  /cookies       "ok", with three cookies of 4,096, 400 and 300 bytes of name and value (Web ADR 0033)
 //
 // Every response carries `server: ceesafe-web`, added by the `Branding` middleware.
 import web_core;
@@ -109,6 +110,37 @@ impl Handler<App> for Stats {
     }
 }
 
+struct Cookies {}
+
+/// Adds `set-cookie: <prefix><n letters>`, byte i of the letters being 'a' + i % 26.
+fn cookie(exchange: borrow mut Exchange, prefix: StringView, n: usize) -> Result<void, HandlerError> {
+    var value = Vector<u8>.create();
+    for (b in prefix.bytes()) {
+        grown(value.push(b))?;
+    }
+    for (i in 0..n) {
+        grown(value.push(97 + truncate<u8>(i % 26)))?;
+    }
+    return exchange.header("set-cookie", value.view());
+}
+
+fn grown(r: Result<void, AllocError>) -> Result<void, HandlerError> =>
+    if (r.isOk()) Ok() else Err(HandlerError.Internal);
+
+impl Handler<App> for Cookies {
+    async fn handle(
+        borrow this,
+        ctx: borrow mut RequestContext<App>,
+        request: borrow Request,
+        exchange: borrow mut Exchange,
+    ) -> Result<void, HandlerError> {
+        cookie(exchange, "s=", 4094)?;
+        cookie(exchange, "id=", 397)?;
+        cookie(exchange, "x=", 298)?;
+        return await exchange.send(Status.ok(), "ok".bytes());
+    }
+}
+
 struct Stop {}
 
 impl Handler<App> for Stop {
@@ -146,6 +178,7 @@ fn application() -> Result<Server<App>, RouteError> {
     server.router().get("/hello/:name", handler(Box.create(Hello {}))?)?;
     server.router().post("/echo", handler(Box.create(Echo {}))?)?;
     server.router().get("/stats", handler(Box.create(Stats {}))?)?;
+    server.router().get("/cookies", handler(Box.create(Cookies {}))?)?;
     server.router().post("/stop", handler(Box.create(Stop {}))?)?;
     return Ok(server);
 }

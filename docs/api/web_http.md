@@ -1097,6 +1097,7 @@ public struct Limits {
     public maxRequestLineBytes: usize;
     public maxHeadBytes: usize;
     public maxHeaders: u32;
+    public maxResponseFieldBytes: usize;
     public maxBodyBytes: u64;
     public maxChunkExtensionBytes: usize;
     public maxTrailerBytes: usize;
@@ -1124,7 +1125,7 @@ What one connection's requests may cost. `defaults()` gives a server's usual val
 public fn defaults() -> Limits
 ```
 
-8 KiB request line, 16 KiB head, 64 fields, 8 MiB body, 256-byte chunk extensions, 4 KiB trailers, 64 KiB
+8 KiB request line, 16 KiB head, 64 fields, 16 KiB of a response's fields, 8 MiB body, 256-byte chunk extensions, 4 KiB trailers, 64 KiB
 drain; 10 s for a head, 60 s idle, 1 s of an idle connection's linger in a drain, 30 s per write; 240 B/s after 5 s (Kestrel's minimum rate); 16 KiB of
 output per flush, 256 KiB of a streamed body gathered; `Date` sent; requests not isolated.
 
@@ -1305,6 +1306,7 @@ public enum FieldError {
     BadValue,
     Reserved,
     TooLarge,
+    OutOfMemory,
 }
 ```
 
@@ -1324,7 +1326,42 @@ A response's status and fields, before they are sent.
 public fn create(capacity: usize) -> Result<ResponseHead, AllocError>
 ```
 
-A head with room for `capacity` bytes of fields ("name: value\r\n" each), status 200.
+A head with room for `capacity` bytes of fields ("name: value\r\n" each), status 200. It does not grow.
+
+### ResponseHead.growing
+
+```ceesafe
+public fn growing(first: usize, limit: usize) -> Result<ResponseHead, AllocError>
+```
+
+A head with room for `first` bytes of fields, which grows when a field needs it, up to `limit` bytes (Web ADR
+0033): each time to twice its size, or to what the field needs if more, and never past `limit`. A `limit`
+below `first` is `first`.
+
+### ResponseHead.capacity
+
+```ceesafe
+public fn capacity(borrow this) -> usize
+```
+
+The bytes the fields' buffer holds now, used or not.
+
+### ResponseHead.limit
+
+```ceesafe
+public fn limit(borrow this) -> usize
+```
+
+The most bytes of fields this head takes.
+
+### ResponseHead.room
+
+```ceesafe
+public fn room(borrow this) -> usize
+```
+
+The most bytes of a value `add` still takes, beyond its name's: the room left under the limit, less the
+four bytes of ": " and CRLF. A field `name: value` fits when `name.length + value.length <= room()`.
 
 ### ResponseHead.reset
 

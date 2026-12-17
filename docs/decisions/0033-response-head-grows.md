@@ -186,3 +186,41 @@ behind it, for one) fails, though the client parsed up to `maxHeadBytes` (16 KiB
 | 3. `FieldError.OutOfMemory`? | yes, a new variant |
 | 4. HTTP/1.1's `out` reserved for a larger head? | yes |
 | 5. 16 KiB by default? | yes |
+
+## 8. Implementation and runs (2026-12-17)
+
+Implemented as §2 decided, on branch `claude/laravel-gaps`:
+
+- `web_http`: `Limits.maxResponseFieldBytes` (16,384); `ResponseHead.growing`, `capacity`, `limit`, `room`;
+  `FieldError.OutOfMemory`; `add` and `upgradeTo` reserve through one private `makeRoom` (twice the capacity, or what
+  the field needs, never past the limit). `Exchange.sendHead` reserves `out` to the fields plus 256 bytes
+  (`HEAD_EXTRA_BYTES`) when the head does not fit it empty. `respondError` resets the head, so it needs no reserve.
+- Drivers: the five sites of §1.2 use `growing(4096, limits.maxResponseFieldBytes)`; `kitBytes` in `web_http1` and
+  `web_http2` counts `response.capacity()`. Kept kits keep their grown head (question 2).
+- `docs/api/web_http.md` rewritten (`tools/api_check.py --write`). `examples/server` gains `GET /cookies`.
+
+**Tests added:** `web_http`'s `response_head_grows_to_its_limit`, `response_head_room_is_what_add_takes`,
+`response_head_create_does_not_grow`, `response_head_grows_by_doubling`; `web_http1`'s `tests/large_heads.cee`
+(`three_cookies_past_4_kib_are_sent_whole`, plain, at read sizes 4096, 1000 and 1, pipelined, and isolated;
+`fields_at_the_limit_are_sent_past_the_write_buffer`, plain and isolated; `fields_past_the_limit_are_a_500`, and
+`/cookies` with a 4 KiB limit); `web_http2`'s `a_head_of_16_kib_is_sent_with_a_continuation` (HEADERS and
+CONTINUATION, 16 fields, 16,384 bytes, a 17th field a 500 on its stream); `web_proxy`'s
+`an_upstream_head_past_4_kib_is_relayed`; `tests/interop/server.py`'s `/cookies` checks. With the default limit set
+back to 4,096, the `web_http1`, `web_http2` and `web_proxy` tests above fail, as they should.
+
+**Runs** (2026-12-17, Linux x86_64, 4 shared cores, released ceesafec 0.95.102, clang, `--cflag -O0`):
+
+| Command | Result |
+|---|---|
+| `ceesafec test` (native) in `web_http`, `web_http1`, `web_http2`, `web_proxy`, `web_server`, `web_static` | 29, 47, 74, 32, 29, 17 passed; 0 failed |
+| `ceesafec test --interp` in `web_http` | 29 passed |
+| `ceesafec test --interp` in `web_http1`, `web_http2` | 45 of 47 and 71 of 74 passed; the others timed out at 60 s under a load average of 12 to 16 from other jobs (`streamed_writes_are_gathered`, `shared_pieces_go_in_one_send`, `a_streamed_body_is_gathered_whole_and_in_order`, `id_map_matches_hash_map` among them), none of them a test of this change; all pass natively |
+| `--sweep alloc` on the new tests (`web_http` `response_head*`, `web_http1` `cookies` and `fields_`, `web_http2` `16_kib`) | 89, 180, 330, 162 sweep runs; 0 failures |
+| `--sweep cancel` on `web_http1`'s `cookies` | 73 sweep runs; 0 failures |
+| `python3 tests/interop/server.py` against `examples/server` | 14 checks ok: the three cookies (4,096, 400, 300 bytes) read whole by http.client, h11 0.16.0, h2 4.4.1 over h2c, and curl 8.5.0 with `--http1.1` and `--http2-prior-knowledge` |
+| `check_layers.py`, `api_check.py`, `fmt --check`, `doc --missing` | clean |
+
+**Not run here:** `web_http3`'s tests and the HTTP/3 interop (this machine's OpenSSL is 3.0.13; `web_quic` needs 3.5);
+the full `run_tests.py` sweeps of every package; Web ADR 0015's idle-memory measurement (`heap`, `run.py`) and the
+benchmark's allocations per request (an idle connection allocates the same 4,096-byte head as before, by
+construction). Left to CI and the benchmark machine.

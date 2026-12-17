@@ -44,7 +44,7 @@ public async fn serveFrom(
     var out = buffer(limits.writeBufferBytes)?;
     var pending = buffer(limits.writeBufferBytes)?;
     var date = DateCache.create(limits.sendDate);
-    var response = match (ResponseHead.create(4096)) {
+    var response = match (ResponseHead.growing(RESPONSE_HEAD_BYTES, limits.maxResponseFieldBytes)) {
         Ok(h) => h,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };
