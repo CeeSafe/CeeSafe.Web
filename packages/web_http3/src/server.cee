@@ -1022,7 +1022,7 @@ async fn serveRequest(
         Ok(b) => b,
         Err(_) => { return; },
     };
-    var response = match (ResponseHead.create(4096)) {
+    var response = match (ResponseHead.growing(4096, limits.maxResponseFieldBytes)) {
         Ok(h) => h,
         Err(_) => { return; },
     };

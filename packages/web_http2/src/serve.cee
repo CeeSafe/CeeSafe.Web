@@ -50,13 +50,15 @@ struct StreamKit {
 /// The most kits a connection keeps for its next streams.
 const KITS_KEPT: usize = 16;
 
-/// The room `makeKit` gives a response head.
+/// The room `makeKit` gives a response head at first; it grows on need up to `maxResponseFieldBytes` (Web ADR 0033)
+/// and a kept kit keeps it (§6, question 2).
 const RESPONSE_HEAD_BYTES: usize = 4096;
 
 /// The bytes of `kit`'s buffers, as their capacities: what a stream task that crashes keeps of it, which the
 /// connection allocated, so the task's own budget does not count it unless told (`Isolation.given`, CeeSafe ADR 0290).
 fn kitBytes(kit: borrow StreamKit) -> u64 =>
-    (kit.carry.capacity() + kit.out.capacity() + kit.pending.capacity() + RESPONSE_HEAD_BYTES + KIT_BOX_BYTES) as u64;
+    (kit.carry.capacity() +
+        kit.out.capacity() + kit.pending.capacity() + kit.response.capacity() + KIT_BOX_BYTES) as u64;
 
 /// The kit's own box, about a `StreamKit`'s size on a 64-bit target (248 bytes), for `kitBytes`.
 const KIT_BOX_BYTES: usize = 256;
@@ -74,7 +76,7 @@ fn makeKit(limits: Limits) -> Result<Box<StreamKit>, NetError> {
         Ok(b) => b,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };
-    let response = match (ResponseHead.create(RESPONSE_HEAD_BYTES)) {
+    let response = match (ResponseHead.growing(RESPONSE_HEAD_BYTES, limits.maxResponseFieldBytes)) {
         Ok(h) => h,
         Err(_) => { return Err(NetError.OutOfMemory); },
     };

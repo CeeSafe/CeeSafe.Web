@@ -235,6 +235,71 @@ impl Application for App {
             }
             return await exchange.send(Status.ok(), "never".bytes());
         }
+        // Web ADR 0033: a response's fields past the head's first 4 KiB. `/cookies`: three cookies of 4,096, 400 and
+        // 300 bytes of name and value. `/fields16k`: 15 fields of 1,024 bytes and one of 1,013, so that with the hook's
+        // `x-hook: 1` the fields are exactly 16,384 bytes. `/fields-over`: 17 of 1,024, which the 17th passes.
+        if (Ascii.equals(p, "/cookies")) {
+            cookie(exchange, "s=", 4094)?;
+            cookie(exchange, "id=", 397)?;
+            cookie(exchange, "x=", 298)?;
+            return await exchange.send(Status.ok(), "ok".bytes());
+        }
+        if (Ascii.equals(p, "/fields16k") || Ascii.equals(p, "/fields-over")) {
+            let over = Ascii.equals(p, "/fields-over");
+            let count: usize = if (over) 17 else 15;
+            for (i in 0..count) {
+                exchange.header(FIELD_NAMES[i * 4..i * 4 + 4], letters(1016)?.view())?;
+            }
+            if (!over) {
+                exchange.header("x-zz", letters(1005)?.view())?;
+            }
+            return await exchange.send(Status.ok(), "ok".bytes());
+        }
+        // Web ADR 0034: fields and a body set, then `restart` and a 404 with "missing". `/restart` writes 10 bytes and
+        // a trailer; `/restart-pending` 16,000 (under the write buffer); `/restart-large` one write of 20,000 (past
+        // it: gathered over HTTP/1.1, Web ADR 0026; relayed at once by an isolated request); `/restart-shared` a 16 KiB shared piece (kept, Web ADR 0030); `/restart-flushed` flushes first, so
+        // `restart` is false and the response goes on. Each answers "refused" if `restart` was not as expected.
+        if (Ascii.equals(p, "/restart") || Ascii.equals(p, "/restart-pending") || Ascii.equals(p, "/restart-large") ||
+            Ascii.equals(p, "/restart-shared") || Ascii.equals(p, "/restart-flushed")) {
+            exchange.header("set-cookie", "a=1".bytes())?;
+            exchange.header("Content-Type", "text/html".bytes())?;
+            exchange.header("vary", "accept".bytes())?;
+            exchange.header("etag", "\"x\"".bytes())?;
+            exchange.header("cache-control", "max-age=60".bytes())?;
+            exchange.setStatus(Status.created());
+            if (Ascii.equals(p, "/restart")) {
+                exchange.setContentLength(10);
+                await exchange.write("0123456789".bytes())?;
+                exchange.trailer("x-t", "1".bytes())?;
+            } else if (Ascii.equals(p, "/restart-pending")) {
+                let block = [120u8; 16000];
+                await exchange.write(block[..])?;
+            } else if (Ascii.equals(p, "/restart-large")) {
+                let block = [120u8; 20000];
+                await exchange.write(block[..])?;
+            } else if (Ascii.equals(p, "/restart-shared")) {
+                var bytes = Vector<u8>.create();
+                for (i in 0..16384) {
+                    grownTest(bytes.push(120))?;
+                }
+                let piece = match (Arc.create(bytes)) {
+                    Ok(a) => a,
+                    Err(_) => { return Err(HandlerError.Internal); },
+                };
+                await exchange.writeShared(piece)?;
+            } else {
+                await exchange.write("early".bytes())?;
+                await exchange.flush()?;
+                if (exchange.restart()) {
+                    return await exchange.write("refused".bytes());
+                }
+                return await exchange.write("late".bytes());
+            }
+            if (!exchange.restart()) {
+                return await exchange.write("refused".bytes());
+            }
+            return await exchange.send(Status.notFound(), "missing".bytes());
+        }
         if (Ascii.equals(p, "/fail")) {
             return Err(HandlerError.Status(Status.notFound()));
         }
@@ -436,4 +501,29 @@ fn grownTest(r: Result<void, AllocError>) -> Result<void, HandlerError> {
         Ok() => { return Ok(); }
         Err(_) => { return Err(HandlerError.Internal); }
     }
+}
+
+/// The names of `/fields16k`'s fields, four bytes each.
+const FIELD_NAMES: StringView = "x-00x-01x-02x-03x-04x-05x-06x-07x-08x-09x-10x-11x-12x-13x-14x-15x-16";
+
+/// `n` bytes, byte i being 'a' + i % 26.
+fn letters(n: usize) -> Result<Vector<u8>, HandlerError> {
+    var v = Vector<u8>.create();
+    for (i in 0..n) {
+        grownTest(v.push(97 + truncate<u8>(i % 26)))?;
+    }
+    return Ok(v);
+}
+
+/// Adds `set-cookie: <prefix><letters(n)>`.
+fn cookie(exchange: borrow mut Exchange, prefix: StringView, n: usize) -> Result<void, HandlerError> {
+    var value = Vector<u8>.create();
+    for (b in prefix.bytes()) {
+        grownTest(value.push(b))?;
+    }
+    let rest = letters(n)?;
+    for (b in rest.view()) {
+        grownTest(value.push(b))?;
+    }
+    return exchange.header("set-cookie", value.view());
 }

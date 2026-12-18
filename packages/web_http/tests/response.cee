@@ -202,3 +202,158 @@ fn response_head_has_on_any_line() -> Result<void, TestFailure> {
     Check.isFalse(h.has("12") || h.has("00 gmt") || h.has("no-store"), "not a value, nor after its colons")?;
     return Ok();
 }
+
+// A head that grows (Web ADR 0033): from 4 KiB to its limit, the same bytes as a fixed head of the limit's size.
+
+fn filler(n: usize) -> Result<Vector<u8>, TestFailure> {
+    var v = Vector<u8>.create();
+    for (i in 0..n) {
+        match (v.push(97 + truncate<u8>(i % 26))) {
+            Ok() => {}
+            Err(_) => { return Err(TestFailure.create("filler")); }
+        }
+    }
+    return Ok(v);
+}
+
+/// Adds fields "x-NN: <filler>" of `size` bytes each (with ": " and CRLF) until `total` bytes, to both heads.
+fn fillBoth(a: borrow mut ResponseHead, b: borrow mut ResponseHead, size: usize, total: usize) -> Result<void, TestFailure> {
+    let value = filler(size - 8)?; // "x-NN" + ": " + CRLF = 8
+    let names = "x-00x-01x-02x-03x-04x-05x-06x-07x-08x-09x-10x-11x-12x-13x-14x-15";
+    var used: usize = 0;
+    var i: usize = 0;
+    while (used + size <= total) {
+        let name = names[i * 4..i * 4 + 4];
+        Check.isTrue(a.add(name, value.view()).isOk(), "the growing head takes the field")?;
+        Check.isTrue(b.add(name, value.view()).isOk(), "the fixed head takes the field")?;
+        used += size;
+        i += 1;
+    }
+    return Ok();
+}
+
+@test
+fn response_head_grows_to_its_limit() -> Result<void, TestFailure> {
+    var g = match (ResponseHead.growing(4096, 16384)) {
+        Ok(v) => v,
+        Err(_) => { return Err(TestFailure.create("a growing head")); },
+    };
+    var f = match (ResponseHead.create(16384)) {
+        Ok(v) => v,
+        Err(_) => { return Err(TestFailure.create("a fixed head")); },
+    };
+    Check.equalU64(4096, g.capacity() as u64)?;
+    Check.equalU64(16384, g.limit() as u64)?;
+    Check.equalU64(16380, g.room() as u64)?;
+    // 16 fields of 1,024 bytes: exactly 16,384.
+    fillBoth(mut g, mut f, 1024, 16384)?;
+    Check.equalU64(16384, g.fieldBytes().length as u64)?;
+    Check.equalU64(16384, g.capacity() as u64)?;
+    Check.equalBytes(f.fieldBytes(), g.fieldBytes())?;
+    Check.equalU64(0, g.room() as u64)?;
+    Check.isTrue(match (g.add("x", "".bytes())) {
+        Err(FieldError.TooLarge) => true,
+        _ => false,
+    }, "past the limit is TooLarge")?;
+    Check.equalU64(16384, g.fieldBytes().length as u64)?;
+    // reset keeps the room it reserved
+    g.reset();
+    Check.equalU64(0, g.fieldBytes().length as u64)?;
+    Check.equalU64(16384, g.capacity() as u64)?;
+    return Ok();
+}
+
+@test
+fn response_head_room_is_what_add_takes() -> Result<void, TestFailure> {
+    var g = match (ResponseHead.growing(64, 200)) {
+        Ok(v) => v,
+        Err(_) => { return Err(TestFailure.create("a growing head")); },
+    };
+    // A 5,000-byte field into a head of 64 growing to 200: refused, and nothing is reserved or written.
+    let big = filler(5000)?;
+    Check.isTrue(match (g.add("set-cookie", big.view())) {
+        Err(FieldError.TooLarge) => true,
+        _ => false,
+    }, "a field past the limit")?;
+    Check.equalU64(64, g.capacity() as u64)?;
+    Check.equalU64(0, g.fieldBytes().length as u64)?;
+    // room() is exact: a value of room() - name fits, one byte more does not.
+    let fits = filler(g.room() - 1)?;
+    let over = filler(g.room())?;
+    Check.isTrue(match (g.add("a", over.view())) {
+        Err(FieldError.TooLarge) => true,
+        _ => false,
+    }, "one byte past room()")?;
+    Check.isTrue(g.add("a", fits.view()).isOk(), "exactly room()")?;
+    Check.equalU64(200, g.fieldBytes().length as u64)?;
+    Check.equalU64(200, g.capacity() as u64)?;
+    return Ok();
+}
+
+@test
+fn response_head_create_does_not_grow() -> Result<void, TestFailure> {
+    var h = match (ResponseHead.create(32)) {
+        Ok(v) => v,
+        Err(_) => { return Err(TestFailure.create("a head")); },
+    };
+    let v = filler(40)?;
+    Check.isTrue(match (h.add("x", v.view())) {
+        Err(FieldError.TooLarge) => true,
+        _ => false,
+    }, "a fixed head refuses what does not fit")?;
+    Check.equalU64(32, h.capacity() as u64)?;
+    Check.equalU64(32, h.limit() as u64)?;
+    return Ok();
+}
+
+@test
+fn response_head_grows_by_doubling() -> Result<void, TestFailure> {
+    var g = match (ResponseHead.growing(100, 1000)) {
+        Ok(v) => v,
+        Err(_) => { return Err(TestFailure.create("a growing head")); },
+    };
+    let a = filler(96)?;
+    Check.isTrue(g.add("", a.view()).isErr(), "an empty name is not a token")?;
+    let b = filler(95)?;
+    Check.isTrue(g.add("x", b.view()).isOk(), "100 bytes: no growth")?;
+    Check.equalU64(100, g.capacity() as u64)?;
+    Check.isTrue(g.add("y", "1".bytes()).isOk(), "one more field")?;
+    Check.equalU64(200, g.capacity() as u64)?; // twice
+    let c = filler(500)?;
+    Check.isTrue(g.add("z", c.view()).isOk(), "a field larger than twice")?;
+    Check.equalU64(611, g.capacity() as u64)?; // 106 + 505: what it needs
+    let d = filler(500)?;
+    Check.isTrue(g.add("w", d.view()).isErr(), "past 1000")?;
+    let e = filler(300)?;
+    Check.isTrue(g.add("w", e.view()).isOk(), "to the limit")?;
+    Check.equalU64(1000, g.capacity() as u64)?; // twice is 1222, the limit 1000
+    return Ok();
+}
+
+// ResponseHead.removeNamed (Web ADR 0034 §2.2): every field of each name, any case, in place; the others in order.
+@test
+fn response_head_remove_named() -> Result<void, TestFailure> {
+    var h = match (ResponseHead.create(512)) {
+        Ok(v) => v,
+        Err(_) => { return Err(TestFailure.create("a head")); },
+    };
+    let added = h.add("Content-Type", "text/html".bytes()).isOk() && h.add("set-cookie", "a=1".bytes()).isOk() &&
+        h.add("content", "x".bytes()).isOk() && h.add("ETag", "\"x\"".bytes()).isOk() &&
+        h.add("set-cookie", "b=2".bytes()).isOk() && h.add("content-type", "again".bytes()).isOk() &&
+        h.add("vary", "accept".bytes()).isOk();
+    Check.isTrue(added, "the fields are added")?;
+    let names = ["content-type", "etag"];
+    Check.equalU64(3, h.removeNamed(names[..]) as u64)?;
+    Check.equalBytes("set-cookie: a=1\r\ncontent: x\r\nset-cookie: b=2\r\nvary: accept\r\n".bytes(), h.fieldBytes())?;
+    let none = ["cont", "set-cookies"];
+    Check.equalU64(0, h.removeNamed(none[..]) as u64)?;
+    let last = ["vary"];
+    Check.equalU64(1, h.removeNamed(last[..]) as u64)?;
+    Check.equalBytes("set-cookie: a=1\r\ncontent: x\r\nset-cookie: b=2\r\n".bytes(), h.fieldBytes())?;
+    let all = ["set-cookie", "content"];
+    Check.equalU64(3, h.removeNamed(all[..]) as u64)?;
+    Check.equalU64(0, h.fieldBytes().length as u64)?;
+    // room comes back
+    Check.equalU64(508, h.room() as u64)?;
+    return Ok();
+}

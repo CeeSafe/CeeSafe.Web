@@ -4,7 +4,13 @@ A networking and web framework written in [CeeSafe](https://ceesafe.github.io/Ce
 TLS, an HTTP client, WebSockets, HTTP/2, a reverse proxy and HTTP/3. It aims for bounded memory, predictable
 backpressure and standards compliance.
 
-**Status:** M0 (contracts and ADRs). The packages exist but are empty; nothing is usable yet.
+**Status:** pre-1.0, usable. Milestones M0–M10 are done (`docs/milestones/`), and the latest release is v0.6.0, the
+library packages at 0.6.0 (implementation plan §11, item 23). HTTP/1.1, HTTP/2 (TLS ALPN `h2` and cleartext `h2c`),
+HTTP/3 over QUIC, TLS, SSE, WebSockets, the HTTP client, the reverse proxy and static files all serve and pass their
+milestones' gates; [httpserver](https://github.com/CeeSafe/httpserver) is built on these packages. Not yet done: v1.0
+hardening (Web ADR 0015): the external audit, and the API freeze at v1.0.0-rc.1, so the public API (`docs/api/`) may
+still change. Main builds with a released ceesafec only; its minimum is in `docs/toolchain.md` and CI
+(`.github/workflows/ci.yml`).
 
 - Plan: [`docs/implementation-plan.md`](docs/implementation-plan.md)
 - Decisions: [`docs/decisions/`](docs/decisions/README.md)
@@ -26,6 +32,7 @@ backpressure and standards compliance.
 | `web_http2` | M7 | HTTP/2 and HPACK |
 | `web_proxy` | M8 | the reverse proxy |
 | `web_static` | M9 | static files: validators, conditionals, one byte range, `sendFile` ([README](packages/web_static/README.md)) |
+| `web_quic` | M10 | QUIC over vendored ngtcp2, behind a sans-I/O shim (Web ADR 0014) |
 | `web_http3` | M10 | HTTP/3 and QPACK over QUIC; 0-RTT and replay ([README](packages/web_http3/README.md)) |
 | `web_server` | M1–M3 | server, router, middleware pipeline |
 
