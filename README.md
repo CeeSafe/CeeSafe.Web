@@ -49,6 +49,6 @@ See [`AGENTS.md`](AGENTS.md) for the project's rules.
 
 ## License
 
-CeeSafe.Web is licensed under the MIT licence ([LICENSE](LICENSE)). `web_tls`'s Android builds carry Mozilla's root
+CeeSafe.Web is licensed under the MIT licence ([LICENSE](LICENSE)). The MIT licence also applies to every earlier version of this code. `web_tls`'s Android builds carry Mozilla's root
 certificate list (`packages/web_tls/c/roots_mozilla.pem`, curl's extract of it), which is under the Mozilla Public
 License 2.0 ([COPYING.MPL](COPYING.MPL)); Web ADR 0018.
